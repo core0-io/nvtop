@@ -1,12 +1,23 @@
 name: Compile Ubuntu
 
 on:
-  - push
-  - pull_request
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      macos:
+        description: Build macOS
+        type: boolean
+        default: false
 
 jobs:
   release:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64]
+    container:
+      image: ${{ vars.MORDOR_REGISTRY }}/ci/buildenv-clojure
+      credentials:
+        username: ${{ secrets.MORDOR_REGISTRY_USERNAME }}
+        password: ${{ secrets.MORDOR_REGISTRY_PASSWORD }}
     if: github.ref_name == 'master' && github.event_name == 'push'
     steps:
       - uses: actions/checkout@v6
@@ -17,7 +28,8 @@ jobs:
           gh release delete latest --yes --cleanup-tag || true
           gh release create latest --target master --latest --notes ""
   build:
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.runner || matrix.os }}
+    container: ${{ matrix.container }}
 
     if: always()
     needs: [release]
@@ -26,7 +38,20 @@ jobs:
       fail-fast: false
 
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest]
+        os: [linux-x64, ubuntu-24.04-arm, macos-latest]
+        macos:
+          - ${{ inputs.macos == true }}
+        include:
+          - os: linux-x64
+            runner: [self-hosted, Linux, X64]
+            container:
+              image: ${{ vars.MORDOR_REGISTRY }}/ci/buildenv-rust
+              credentials:
+                username: ${{ secrets.MORDOR_REGISTRY_USERNAME }}
+                password: ${{ secrets.MORDOR_REGISTRY_PASSWORD }}
+        exclude:
+          - os: macos-latest
+            macos: false
 
     env:
       BUILD_DIR: build
@@ -37,7 +62,7 @@ jobs:
 
     - name: Install dependencies
       if: runner.os == 'Linux'
-      run: sudo apt-get update && sudo apt-get install -y libncurses5-dev libncursesw5-dev libdrm-dev libsystemd-dev
+      run: $(command -v sudo) apt-get update && $(command -v sudo) apt-get install -y libncurses-dev libdrm-dev libsystemd-dev
 
     - name: Configure CMake
       run: cmake -S . -B $BUILD_DIR
