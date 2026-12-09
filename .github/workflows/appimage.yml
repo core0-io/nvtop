@@ -34,7 +34,7 @@ jobs:
       # Pull request builds must not get repository write access. The build
       # runs untrusted PR code in a container, so no credentials are persisted
       # in the checked-out .git directory either.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
           persist-credentials: false
 

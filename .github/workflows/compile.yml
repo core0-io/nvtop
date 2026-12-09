@@ -22,46 +22,37 @@ jobs:
         username: ${{ secrets.MORDOR_REGISTRY_USERNAME }}
         password: ${{ secrets.MORDOR_REGISTRY_PASSWORD }}
     if: github.ref_name == 'master' && github.event_name == 'push'
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release delete latest --yes --cleanup-tag || true
           gh release create latest --target master --latest --notes ""
-  build:
-    runs-on: ${{ matrix.runner || matrix.os }}
-    container: ${{ matrix.container }}
+
+  build-linux-x64:
+    runs-on: [self-hosted, Linux, X64]
+    container:
+      image: ${{ vars.MORDOR_REGISTRY }}/ci/buildenv-rust
+      credentials:
+        username: ${{ secrets.MORDOR_REGISTRY_USERNAME }}
+        password: ${{ secrets.MORDOR_REGISTRY_PASSWORD }}
 
     if: always()
     needs: [release]
-
-    strategy:
-      fail-fast: false
-
-      matrix:
-        os: [linux-x64, ubuntu-24.04-arm, macos-latest]
-        macos:
-          - ${{ inputs.macos == true }}
-        include:
-          - os: linux-x64
-            runner: [self-hosted, Linux, X64]
-            container:
-              image: ${{ vars.MORDOR_REGISTRY }}/ci/buildenv-rust
-              credentials:
-                username: ${{ secrets.MORDOR_REGISTRY_USERNAME }}
-                password: ${{ secrets.MORDOR_REGISTRY_PASSWORD }}
-        exclude:
-          - os: macos-latest
-            macos: false
+    permissions:
+      contents: write
 
     env:
       BUILD_DIR: build
       DEBIAN_FRONTEND: noninteractive
+      ARTIFACT_NAME: linux-x64
 
-    steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+    steps: &build-steps
+    - uses: actions/checkout@7
       with:
         persist-credentials: false
 
@@ -86,9 +77,9 @@ jobs:
       run: DESTDIR="$PWD/build/install" cmake --build $BUILD_DIR --target install
 
     - name: Upload
-      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      uses: actions/upload-artifact@7
       with:
-        name: nvtop ${{ matrix.os }}
+        name: nvtop ${{ env.ARTIFACT_NAME }}
         path: ${{ env.BUILD_DIR }}/install
 
     - name: Upload to release
@@ -98,3 +89,29 @@ jobs:
       run: |
         mv "$PWD/build/install/usr/local/bin/nvtop" nvtop-${{runner.os}}-${{runner.arch}}
         gh release upload latest nvtop-${{runner.os}}-${{runner.arch}} --clobber
+
+  build:
+    runs-on: ${{ matrix.os }}
+
+    if: always()
+    needs: [release]
+    permissions:
+      contents: write
+
+    strategy:
+      fail-fast: false
+
+      matrix:
+        os: [ubuntu-24.04-arm, macos-latest]
+        macos:
+          - ${{ inputs.macos == true }}
+        exclude:
+          - os: macos-latest
+            macos: false
+
+    env:
+      BUILD_DIR: build
+      DEBIAN_FRONTEND: noninteractive
+      ARTIFACT_NAME: ${{ matrix.os }}
+
+    steps: *build-steps

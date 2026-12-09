@@ -5,6 +5,7 @@ cmake-build*/
 .vscode
 .idea
 .DS_Store
+.openidea
 
 # AppImage build artifacts
 /AppDir/
