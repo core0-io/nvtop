@@ -20,13 +20,21 @@
  */
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <gtest/gtest.h>
 #include <iostream>
+#include <string>
+#include <unistd.h>
 #include <vector>
 
 extern "C" {
+#include "ini.h"
+#include "nvtop/extract_gpuinfo_common.h"
 #include "nvtop/interface.h"
 #include "nvtop/interface_layout_selection.h"
+#include "nvtop/interface_options.h"
+#include "nvtop/pcie_utilization.h"
 }
 
 static std::ostream &operator<<(std::ostream &os, const struct window_position &win) {
@@ -38,6 +46,8 @@ namespace {
 
 // Returns true if the two windows overlap, false otherwise.
 bool window_position_overlap(struct window_position &w1, struct window_position &w2) {
+  if (!w1.sizeX || !w1.sizeY || !w2.sizeX || !w2.sizeY)
+    return false;
   bool overlapX = w1.posX == w2.posX || (w1.posX < w2.posX && w1.posX + w1.sizeX - 1 >= w2.posX) ||
                   (w1.posX > w2.posX && w2.posX + w2.sizeX - 1 >= w1.posX);
   bool overlapY = w1.posY == w2.posY || (w1.posY < w2.posY && w1.posY + w1.sizeY - 1 >= w2.posY) ||
@@ -199,6 +209,1633 @@ TEST(InterfaceLayout, FixInfiniteLoop) {
 }
 
 TEST(InterfaceLayout, LayoutSelection_test_fail_case1) { test_with_terminal_size(32, 3, 55, 16, 1760); }
+
+namespace {
+
+struct GroupedLayout {
+  unsigned header_rows, header_cols;
+  struct window_position screen, process, setup;
+  std::vector<nvtop_interface_gpu_opts> options;
+  std::vector<struct window_position> headers, plots;
+  std::vector<unsigned> mapping;
+  bool hide_processes = false;
+  process_field_displayed process_fields = process_default_displayed_field();
+
+  GroupedLayout(unsigned devices, unsigned rows, unsigned cols, unsigned header_rows = 3, unsigned header_cols = 55)
+      : header_rows(header_rows), header_cols(header_cols), screen{0, 0, cols, rows},
+        options(devices, nvtop_interface_gpu_opts{.to_draw = plot_default_draw_info()}), headers(devices),
+        mapping(devices) {}
+
+  void compute(bool grouped = true) {
+    unsigned count = 0;
+    plots.resize(MAX_CHARTS);
+    auto layout = grouped ? compute_sizes_from_layout_grouped : compute_sizes_from_layout;
+    layout(options.size(), header_rows, header_cols, screen.sizeY, screen.sizeX, options.data(), process_fields,
+           headers.data(), &count, plots.data(), mapping.data(), &process, &setup, hide_processes);
+    plots.resize(count);
+  }
+
+  void check(bool require_grouping = true) {
+    std::vector<struct window_position> windows = headers;
+    windows.insert(windows.end(), plots.begin(), plots.end());
+    if (!window_is_empty(process)) {
+      EXPECT_TRUE(check_window_inside(process, screen));
+      windows.push_back(process);
+    }
+    EXPECT_TRUE(check_no_windows_overlap(windows));
+    if (!window_is_empty(setup))
+      EXPECT_TRUE(check_window_inside(setup, screen));
+
+    std::vector<unsigned> metrics_per_plot(plots.size());
+    unsigned devices_with_plots = 0;
+    for (unsigned i = 0; i < options.size(); ++i) {
+      EXPECT_EQ(headers[i].sizeY, header_rows);
+      EXPECT_GE(headers[i].sizeX, header_cols);
+      unsigned metrics = plot_count_draw_info(options[i].to_draw);
+      if (!metrics) {
+        EXPECT_EQ(mapping[i], UINT_MAX);
+        continue;
+      }
+      devices_with_plots++;
+      if (plots.empty())
+        continue;
+      ASSERT_LT(mapping[i], plots.size());
+      metrics_per_plot[mapping[i]] += metrics;
+      if (require_grouping) {
+        const auto &plot = plots[mapping[i]];
+        EXPECT_EQ(headers[i].posX, plot.posX);
+        EXPECT_EQ(headers[i].sizeX, plot.sizeX);
+        EXPECT_EQ(headers[i].posY + headers[i].sizeY, plot.posY);
+        EXPECT_TRUE(check_window_inside(headers[i], screen));
+      }
+    }
+    if (require_grouping)
+      EXPECT_EQ(plots.size(), devices_with_plots);
+    for (unsigned i = 0; i < plots.size(); ++i) {
+      EXPECT_TRUE(check_window_inside(plots[i], screen));
+      EXPECT_GE(plots[i].sizeY, 7u);
+      EXPECT_GT(metrics_per_plot[i], 0u);
+      EXPECT_LE(metrics_per_plot[i], MAX_LINES_PER_PLOT);
+      unsigned frame_cols = 5;
+      EXPECT_GE(plots[i].sizeX, frame_cols + 10 * metrics_per_plot[i]);
+      ASSERT_GT(metrics_per_plot[i], 0u);
+      EXPECT_EQ((plots[i].sizeX - frame_cols) % metrics_per_plot[i], 0u);
+      EXPECT_TRUE(check_window_below(process, plots[i]));
+    }
+    if (hide_processes || !process_field_displayed_count(process_fields))
+      EXPECT_TRUE(window_is_empty(process));
+  }
+
+  // Every header sits above its chart and overlaps it horizontally, as when
+  // headers share a column above several charts.
+  void check_headers_above_their_charts() {
+    for (unsigned i = 0; i < options.size(); ++i) {
+      if (mapping[i] == UINT_MAX)
+        continue;
+      ASSERT_LT(mapping[i], plots.size());
+      const auto &plot = plots[mapping[i]];
+      EXPECT_LE(headers[i].posY + headers[i].sizeY, plot.posY) << "GPU " << i;
+      EXPECT_LT(headers[i].posX, plot.posX + plot.sizeX) << "GPU " << i;
+      EXPECT_LT(plot.posX, headers[i].posX + headers[i].sizeX) << "GPU " << i;
+    }
+  }
+};
+
+} // namespace
+
+TEST(InterfaceGroupedLayout, EachChartKeepsTicksInSmallTerminals) {
+  for (bool grouped : {false, true}) {
+    GroupedLayout layout(4, 7, 100, 0, 68);
+    layout.hide_processes = true;
+    layout.process_fields = 0;
+    layout.compute(grouped);
+    layout.check(false);
+    ASSERT_EQ(layout.plots.size(), 4u);
+    for (unsigned i = 0; i < layout.plots.size(); ++i) {
+      EXPECT_EQ(layout.plots[i].posY, 0u);
+      EXPECT_EQ(layout.plots[i].sizeY, 7u);
+      EXPECT_EQ(layout.plots[i].sizeX, 25u);
+      if (i)
+        EXPECT_EQ(layout.plots[i].posX, layout.plots[i - 1].posX + layout.plots[i - 1].sizeX);
+    }
+  }
+}
+
+TEST(InterfaceGroupedLayout, StacksEachHeaderAboveItsPlot) {
+  GroupedLayout layout(3, 52, 180);
+  layout.compute();
+  layout.check();
+  for (unsigned i = 1; i < layout.headers.size(); ++i)
+    EXPECT_TRUE(check_window_below(layout.headers[i], layout.plots[i - 1]));
+}
+
+TEST(InterfaceGroupedLayout, SharesRowsWhenHeightIsLimited) {
+  GroupedLayout layout(4, 38, 180);
+  layout.compute();
+  layout.check();
+  EXPECT_EQ(layout.headers[0].posY, layout.headers[1].posY);
+  EXPECT_EQ(layout.plots[0].posY, layout.plots[1].posY);
+  EXPECT_TRUE(check_window_below(layout.headers[2], layout.plots[0]));
+  EXPECT_EQ(layout.headers[2].posY, layout.headers[3].posY);
+  EXPECT_EQ(layout.plots[2].posY, layout.plots[3].posY);
+}
+
+TEST(InterfaceGroupedLayout, StackedHeadersShareAColumnAboveTheirCharts) {
+  // Two headers per row only fit with 7-row charts. One band with two headers
+  // stacked in each column gives every chart at least 11 rows.
+  GroupedLayout layout(4, 30, 180);
+  layout.compute();
+  layout.check(false);
+  layout.check_headers_above_their_charts();
+  ASSERT_EQ(layout.plots.size(), 4u);
+  for (unsigned i = 0; i < 4; ++i) {
+    EXPECT_EQ(layout.headers[i].posX, i < 2 ? 0u : 90u);
+    EXPECT_EQ(layout.headers[i].sizeX, 90u);
+    EXPECT_EQ(layout.plots[i].posY, layout.plots[0].posY);
+    EXPECT_GE(layout.plots[i].sizeY, 11u);
+    // Charts keep the device order, each pair under its header column
+    EXPECT_GE(layout.plots[i].posX, layout.headers[i].posX);
+    EXPECT_LE(layout.plots[i].posX + layout.plots[i].sizeX, layout.headers[i].posX + layout.headers[i].sizeX);
+    if (i)
+      EXPECT_GT(layout.plots[i].posX, layout.plots[i - 1].posX);
+  }
+  // GPU 1 below GPU 0 and GPU 3 below GPU 2, separated by a blank row
+  EXPECT_EQ(layout.headers[1].posY, layout.headers[0].posY + layout.headers[0].sizeY + 1);
+  EXPECT_EQ(layout.headers[3].posY, layout.headers[1].posY);
+  EXPECT_EQ(layout.headers[2].posY, layout.headers[0].posY);
+  EXPECT_EQ(layout.plots[0].posY, layout.headers[1].posY + layout.headers[1].sizeY);
+}
+
+TEST(InterfaceGroupedLayout, FitsMoreThanTwoPlotsPerRow) {
+  GroupedLayout layout(6, 38, 240);
+  layout.compute();
+  layout.check();
+  for (unsigned i = 0; i < 3; ++i) {
+    EXPECT_EQ(layout.headers[i].posY, layout.headers[0].posY);
+    EXPECT_EQ(layout.plots[i].posY, layout.plots[0].posY);
+  }
+  EXPECT_TRUE(check_window_below(layout.headers[3], layout.plots[0]));
+}
+
+TEST(InterfaceGroupedLayout, BalancesUnevenRows) {
+  GroupedLayout layout(5, 38, 230);
+  layout.compute();
+  layout.check();
+  EXPECT_EQ(layout.headers[0].posY, layout.headers[2].posY);
+  EXPECT_TRUE(check_window_below(layout.headers[3], layout.plots[2]));
+  EXPECT_EQ(layout.headers[3].posY, layout.headers[4].posY);
+}
+
+TEST(InterfaceGroupedLayout, RoundedPlotsStillFitTheirHeaders) {
+  GroupedLayout layout(2, 16, 114, 3, 56);
+  layout.compute();
+  layout.check();
+  EXPECT_EQ(layout.headers[0].sizeX, 57u);
+  EXPECT_EQ(layout.headers[1].sizeX, 57u);
+}
+
+TEST(InterfaceGroupedLayout, MinimumChartWidthCanExceedHeaderWidth) {
+  GroupedLayout layout(2, 16, 90, 3, 15);
+  for (auto &option : layout.options)
+    option.to_draw = plot_npu_default_draw_info();
+  layout.compute();
+  layout.check();
+  for (const auto &plot : layout.plots)
+    EXPECT_EQ(plot.sizeX, 45u);
+}
+
+TEST(InterfaceGroupedLayout, DisabledChartsDoNotShiftDeviceMapping) {
+  GroupedLayout layout(4, 30, 180);
+  layout.options[0].to_draw = 0;
+  layout.options[2].to_draw = 0;
+  layout.compute();
+  layout.check(false);
+  layout.check_headers_above_their_charts();
+  EXPECT_EQ(layout.plots.size(), 2u);
+  EXPECT_EQ(layout.mapping[1], 0u);
+  EXPECT_EQ(layout.mapping[3], 1u);
+}
+
+TEST(InterfaceGroupedLayout, MixedMetricCountsKeepHeadersAligned) {
+  // Wide enough for the four-metric chart below its own header to keep 18
+  // history columns per line: sharing the width by line gives no more.
+  GroupedLayout layout(4, 16, 320);
+  for (unsigned i = 0; i < layout.options.size(); ++i) {
+    layout.options[i].to_draw = 0;
+    for (unsigned metric = 0; metric <= i; ++metric)
+      layout.options[i].to_draw = plot_add_draw_info((enum plot_information)metric, layout.options[i].to_draw);
+  }
+  layout.compute();
+  layout.check();
+  for (const auto &header : layout.headers)
+    EXPECT_EQ(header.posY, 0u);
+}
+
+TEST(InterfaceGroupedLayout, DisabledChartsKeepHeadersAndProcesses) {
+  GroupedLayout layout(3, 26, 120, 5);
+  for (auto &option : layout.options)
+    option.to_draw = 0;
+  layout.compute();
+  layout.check(false);
+  EXPECT_TRUE(layout.plots.empty());
+  EXPECT_FALSE(window_is_empty(layout.process));
+  for (const auto &header : layout.headers)
+    EXPECT_TRUE(check_window_below(layout.process, header));
+}
+
+TEST(InterfaceGroupedLayout, TinyTerminalsDoNotAllocateChartsOrProcesses) {
+  GroupedLayout layout(3, 4, 120, 5);
+  layout.compute();
+  layout.check(false);
+  EXPECT_TRUE(layout.plots.empty());
+  EXPECT_TRUE(window_is_empty(layout.process));
+}
+
+TEST(InterfaceGroupedLayout, PrefersSideBySideOverShortStackedCharts) {
+  // Stacking four devices fits 60 rows only with 8 or 9 row charts, while two
+  // columns give each chart about 20 rows.
+  GroupedLayout layout(4, 59, 200);
+  layout.compute();
+  layout.check();
+  EXPECT_EQ(layout.headers[0].posY, layout.headers[1].posY);
+  for (const auto &plot : layout.plots)
+    EXPECT_GE(plot.sizeY, 11u);
+  // When only one header fits across, stacking the four devices one below
+  // the other gives short charts again: two bands each stack two headers
+  // above two charts instead.
+  GroupedLayout narrow(4, 59, 100);
+  narrow.compute();
+  narrow.check(false);
+  narrow.check_headers_above_their_charts();
+  ASSERT_EQ(narrow.plots.size(), 4u);
+  for (unsigned band = 0; band < 2; ++band) {
+    unsigned first = 2 * band;
+    EXPECT_EQ(narrow.headers[first].posX, narrow.headers[first + 1].posX);
+    EXPECT_TRUE(check_window_below(narrow.headers[first + 1], narrow.headers[first]));
+    EXPECT_EQ(narrow.plots[first].posY, narrow.plots[first + 1].posY);
+    EXPECT_LT(narrow.plots[first].posX, narrow.plots[first + 1].posX);
+    EXPECT_GE(narrow.plots[first].sizeY, 11u);
+  }
+  EXPECT_TRUE(check_window_below(narrow.headers[2], narrow.plots[0]));
+}
+
+TEST(InterfaceGroupedLayout, HiddenProcessesAllowMoreVerticalGroups) {
+  GroupedLayout layout(2, 28, 120);
+  layout.compute();
+  layout.check();
+  EXPECT_EQ(layout.headers[0].posY, layout.headers[1].posY);
+  layout.hide_processes = true;
+  layout.compute();
+  layout.check();
+  EXPECT_TRUE(check_window_below(layout.headers[1], layout.plots[0]));
+}
+
+TEST(InterfaceGroupedLayout, NoProcessFieldsGivesChartsFullHeight) {
+  GroupedLayout layout(1, 80, 120);
+  layout.process_fields = 0;
+  layout.compute();
+  layout.check();
+  ASSERT_EQ(layout.plots.size(), 1u);
+  EXPECT_EQ(layout.plots[0].posY + layout.plots[0].sizeY, layout.screen.sizeY);
+}
+
+TEST(InterfaceGroupedLayout, ExtraInfoRowsStayAboveTheirCharts) {
+  // Base header, dynamic info, dynamic plus one static row, and larger grids.
+  for (unsigned header_rows : {3u, 4u, 5u, 6u, 9u}) {
+    SCOPED_TRACE(header_rows);
+    GroupedLayout layout(4, 60, 240, header_rows, 78);
+    layout.compute();
+    layout.check();
+  }
+}
+
+TEST(InterfaceGroupedLayout, ResizingRecomputesColumnsAndHeaderHeight) {
+  GroupedLayout layout(4, 70, 180);
+  layout.compute();
+  layout.check();
+  EXPECT_TRUE(check_window_below(layout.headers[1], layout.plots[0]));
+  layout.screen.sizeY = 43;
+  layout.header_rows = 5;
+  layout.compute();
+  layout.check();
+  EXPECT_EQ(layout.headers[0].posY, layout.headers[1].posY);
+  layout.screen.sizeY = 80;
+  layout.compute();
+  layout.check();
+  EXPECT_TRUE(check_window_below(layout.headers[1], layout.plots[0]));
+}
+
+TEST(InterfaceGroupedLayout, CompactFallbackPreservesMergedCharts) {
+  GroupedLayout grouped(8, 26, 189, 3, 78);
+  GroupedLayout original = grouped;
+  grouped.compute();
+  original.compute(false);
+  grouped.check(false);
+  ASSERT_EQ(grouped.plots.size(), 5u);
+  EXPECT_EQ(grouped.mapping, original.mapping);
+  ASSERT_EQ(grouped.plots.size(), original.plots.size());
+  for (unsigned i = 0; i < grouped.plots.size(); ++i) {
+    EXPECT_EQ(grouped.plots[i].posX, original.plots[i].posX);
+    EXPECT_EQ(grouped.plots[i].posY, original.plots[i].posY);
+    EXPECT_EQ(grouped.plots[i].sizeX, original.plots[i].sizeX);
+    EXPECT_EQ(grouped.plots[i].sizeY, original.plots[i].sizeY);
+  }
+}
+
+TEST(InterfaceGroupedLayout, CompactHeadersFollowSingleRowPlotOrder) {
+  // Reproduce the 30x136 preview report (one row belongs to the shortcuts).
+  // One header above each chart fits only with 7-row charts, so two header
+  // columns each stack two headers above two narrow charts. With one metric,
+  // those still keep the most history columns per line asked for; two
+  // metrics would prefer two bands of wider charts.
+  for (unsigned extra_rows = 0; extra_rows <= 3; ++extra_rows) {
+    SCOPED_TRACE(extra_rows);
+    GroupedLayout grouped(4, 29 + 2 * extra_rows, 136, 3 + extra_rows, 68);
+    for (auto &option : grouped.options)
+      option.to_draw = 1;
+    GroupedLayout original = grouped;
+    grouped.compute();
+    original.compute(false);
+    grouped.check(false);
+    ASSERT_EQ(grouped.plots.size(), 4u);
+    EXPECT_EQ(grouped.mapping, original.mapping);
+    for (unsigned i = 0; i < 4; ++i) {
+      EXPECT_EQ(grouped.headers[i].posX, original.headers[i / 2].posX);
+      EXPECT_EQ(grouped.headers[i].posY, original.headers[i % 2 ? 2 : 0].posY);
+      EXPECT_EQ(grouped.headers[i].posX, i < 2 ? 0u : 68u);
+      EXPECT_EQ(grouped.headers[i].posY, (i % 2) * (4 + extra_rows));
+      EXPECT_EQ(grouped.headers[i].sizeX, 68u);
+      EXPECT_EQ(grouped.headers[i].sizeY, 3 + extra_rows);
+      EXPECT_EQ(grouped.plots[i].posX, original.plots[i].posX);
+      EXPECT_EQ(grouped.plots[i].posY, original.plots[i].posY);
+      EXPECT_EQ(grouped.plots[i].sizeX, original.plots[i].sizeX);
+      EXPECT_EQ(grouped.plots[i].sizeY, original.plots[i].sizeY);
+      EXPECT_TRUE(check_window_inside(grouped.headers[i], grouped.screen));
+    }
+    // The original layout retains its familiar row order: 0,1 above 2,3.
+    EXPECT_EQ(original.headers[0].posY, original.headers[1].posY);
+    EXPECT_EQ(original.headers[2].posY, original.headers[3].posY);
+    EXPECT_EQ(grouped.process.posY, original.process.posY);
+    EXPECT_EQ(grouped.process.sizeY, original.process.sizeY);
+  }
+}
+
+TEST(InterfaceGroupedLayout, HeaderColumnsHandleUnevenStacksAndDisabledCharts) {
+  GroupedLayout grouped(5, 29, 155, 3, 68);
+  grouped.options[1].to_draw = 0;
+  grouped.compute();
+  grouped.check(false);
+  grouped.check_headers_above_their_charts();
+  ASSERT_EQ(grouped.plots.size(), 4u);
+  EXPECT_EQ(grouped.mapping[1], UINT_MAX);
+  // The GPU without a chart stays in device order, stacked between GPU 0 and
+  // GPU 2 above their charts. GPU 3 and GPU 4 share the other column.
+  for (unsigned i = 0; i < 5; ++i) {
+    EXPECT_EQ(grouped.headers[i].posX, i < 3 ? 0u : grouped.headers[3].posX);
+    EXPECT_TRUE(check_window_inside(grouped.headers[i], grouped.screen));
+  }
+  EXPECT_GT(grouped.headers[3].posX, 0u);
+  EXPECT_TRUE(check_window_below(grouped.headers[1], grouped.headers[0]));
+  EXPECT_TRUE(check_window_below(grouped.headers[2], grouped.headers[1]));
+  EXPECT_TRUE(check_window_below(grouped.headers[4], grouped.headers[3]));
+  EXPECT_EQ(grouped.headers[3].posY, grouped.headers[0].posY);
+  for (unsigned i = 1; i < 4; ++i)
+    EXPECT_EQ(grouped.plots[i].posY, grouped.plots[0].posY);
+}
+
+TEST(InterfaceGroupedLayout, HeaderColumnsWorkAcrossThreeColumnsAndMultiplePlotRows) {
+  // Six GPUs use three header columns, each stacking two headers above two
+  // charts, in one plot row: with one metric, those charts still keep the
+  // most history columns per line asked for.
+  GroupedLayout six(6, 29, 204, 3, 68);
+  for (auto &option : six.options)
+    option.to_draw = 1;
+  GroupedLayout original = six;
+  six.compute();
+  original.compute(false);
+  six.check(false);
+  six.check_headers_above_their_charts();
+  ASSERT_EQ(six.plots.size(), 6u);
+  const unsigned three_column_slots[] = {0, 3, 1, 4, 2, 5};
+  for (unsigned i = 0; i < 6; ++i) {
+    const auto &slot = original.headers[three_column_slots[i]];
+    EXPECT_EQ(six.headers[i].posX, slot.posX);
+    EXPECT_EQ(six.headers[i].posY, slot.posY);
+    EXPECT_TRUE(check_window_inside(six.headers[i], six.screen));
+  }
+  EXPECT_EQ(six.plots.front().posY, six.plots.back().posY);
+
+  // Four GPUs with four metrics each: a 68-column header fits above each
+  // 65-column chart, two per plot row.
+  GroupedLayout four(4, 39, 136, 3, 68);
+  for (auto &option : four.options)
+    option.to_draw = plot_npu_default_draw_info();
+  four.compute();
+  four.check(false);
+  four.check_headers_above_their_charts();
+  for (unsigned i = 0; i < 4; ++i) {
+    EXPECT_EQ(four.headers[i].posX, four.plots[i].posX);
+    EXPECT_EQ(four.headers[i].posY + four.headers[i].sizeY, four.plots[i].posY);
+  }
+  EXPECT_EQ(four.headers[0].posY, four.headers[1].posY);
+  EXPECT_NE(four.plots.front().posY, four.plots.back().posY);
+  for (const auto &plot : four.plots)
+    EXPECT_GE(plot.sizeY, 11u);
+}
+
+TEST(InterfaceGroupedLayout, TerminalSizesDoNotOverlapOrMisplaceWindows) {
+  for (unsigned devices : {0u, 1u, 2u, 3u, 6u, 16u, 32u, 64u}) {
+    for (unsigned rows : {1u, 4u, 10u, 16u, 20u, 26u, 40u, 80u, 160u}) {
+      for (unsigned cols : {1u, 25u, 55u, 79u, 110u, 120u, 189u, 240u, 512u, 1760u}) {
+        for (unsigned header_rows : {3u, 4u, 5u, 9u}) {
+          for (bool hide_processes : {false, true}) {
+            SCOPED_TRACE(::testing::Message()
+                         << devices << " devices, terminal " << rows << "x" << cols << ", header rows " << header_rows
+                         << ", hide processes " << hide_processes);
+            for (unsigned mode = 0; mode < 3; ++mode) {
+              SCOPED_TRACE(mode);
+              GroupedLayout layout(devices, rows, cols, header_rows);
+              layout.hide_processes = hide_processes;
+              for (unsigned i = 0; i < devices; ++i) {
+                if (mode == 1 && i % 3 == 1) // Mix disabled and enabled charts.
+                  layout.options[i].to_draw = 0;
+                if (mode == 2) // Include completely disabled charts.
+                  layout.options[i].to_draw = 0;
+              }
+              layout.compute();
+              layout.check(false);
+              ASSERT_FALSE(::testing::Test::HasFailure());
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(InterfaceGroupedLayout, CompactPlotRowsHaveTheirOwnHeaderBlocks) {
+  for (unsigned extra_rows = 0; extra_rows <= 3; ++extra_rows) {
+    SCOPED_TRACE(extra_rows);
+    // The user's 52x83 preview, excluding its shortcut row. Only one header
+    // fits across the screen, but each plot row can hold two charts.
+    GroupedLayout grouped(4, 51 + 4 * extra_rows, 83, 3 + extra_rows, 68);
+    GroupedLayout original = grouped;
+    grouped.compute();
+    original.compute(false);
+    grouped.check(false);
+    ASSERT_EQ(grouped.plots.size(), 4u);
+    EXPECT_EQ(grouped.mapping, original.mapping);
+    EXPECT_EQ(grouped.headers[0].posY, 0u);
+    EXPECT_EQ(grouped.headers[1].posY, 4 + extra_rows);
+    EXPECT_EQ(grouped.plots[0].posY, grouped.headers[1].posY + grouped.headers[1].sizeY);
+    EXPECT_EQ(grouped.plots[1].posY, grouped.plots[0].posY);
+    EXPECT_EQ(grouped.headers[2].posY, grouped.plots[0].posY + grouped.plots[0].sizeY + 1);
+    EXPECT_EQ(grouped.headers[3].posY, grouped.headers[2].posY + grouped.headers[2].sizeY + 1);
+    EXPECT_EQ(grouped.plots[2].posY, grouped.headers[3].posY + grouped.headers[3].sizeY);
+    EXPECT_EQ(grouped.plots[3].posY, grouped.plots[2].posY);
+    EXPECT_EQ(grouped.setup.posY, grouped.plots[0].posY);
+    EXPECT_EQ(grouped.process.posY, original.process.posY);
+    EXPECT_EQ(grouped.process.sizeY, original.process.sizeY);
+    for (unsigned i = 0; i < 4; ++i) {
+      EXPECT_EQ(grouped.plots[i].posX, original.plots[i].posX);
+      EXPECT_EQ(grouped.plots[i].sizeX, original.plots[i].sizeX);
+      EXPECT_EQ(grouped.plots[i].sizeY, original.plots[i].sizeY);
+      EXPECT_TRUE(check_window_inside(grouped.headers[i], grouped.screen));
+    }
+  }
+}
+
+TEST(InterfaceGroupedLayout, CompactHeaderBlocksHandleMergedAndDisabledCharts) {
+  GroupedLayout grouped(8, 60, 95, 3, 68);
+  grouped.options[1].to_draw = 0;
+  grouped.compute();
+  grouped.check(false);
+  ASSERT_GT(grouped.plots.size(), 1u);
+  ASSERT_LT(grouped.plots.size(), 7u);
+  EXPECT_EQ(grouped.mapping[1], UINT_MAX);
+  EXPECT_NE(grouped.plots.front().posY, grouped.plots.back().posY);
+  for (unsigned i = 0; i < 8; ++i) {
+    EXPECT_TRUE(check_window_inside(grouped.headers[i], grouped.screen));
+    if (i == 1)
+      continue;
+    const auto &plot = grouped.plots[grouped.mapping[i]];
+    EXPECT_TRUE(check_window_below(plot, grouped.headers[i]));
+    for (const auto &earlier_plot : grouped.plots) {
+      if (earlier_plot.posY < plot.posY)
+        EXPECT_TRUE(check_window_below(grouped.headers[i], earlier_plot));
+    }
+  }
+}
+
+TEST(InterfaceLayout, BalancedPlotsKeepDeviceOrderAndWidths) {
+  // Balancing the plot rows used to move a plot to the next row past the plots
+  // following it, and the positions, stored in row order, then went to other
+  // devices: GPU 6 got a 17-column chart for its four metrics.
+  GroupedLayout original(12, 43, 186, 3, 68);
+  const unsigned counts[] = {1, 2, 2, 1, 4, 1, 4, 4, 1, 4, 2, 1};
+  for (unsigned i = 0; i < 12; ++i)
+    original.options[i].to_draw = (1 << counts[i]) - 1;
+  original.compute(false);
+  original.check(false);
+  ASSERT_EQ(original.plots.size(), 12u);
+  for (unsigned i = 1; i < 12; ++i) {
+    const auto &previous = original.plots[i - 1], &plot = original.plots[i];
+    EXPECT_TRUE(plot.posY > previous.posY || (plot.posY == previous.posY && plot.posX > previous.posX)) << i;
+  }
+}
+
+namespace {
+
+bool same_window(const struct window_position &first, const struct window_position &second) {
+  return first.posX == second.posX && first.posY == second.posY && first.sizeX == second.sizeX &&
+         first.sizeY == second.sizeY;
+}
+
+void set_metric_counts(GroupedLayout &layout, std::initializer_list<unsigned> counts) {
+  unsigned i = 0;
+  for (unsigned count : counts)
+    layout.options[i++].to_draw = (1 << count) - 1;
+}
+
+} // namespace
+
+TEST(InterfaceGroupedLayout, MergedChartsDoNotDrawDevicesWithoutCharts) {
+  // GPU 0 and GPU 4 share a chart: the three GPUs between them have none,
+  // keep their headers there, and must not be counted in the chart.
+  GroupedLayout layout(6, 36, 80, 3, 68);
+  set_metric_counts(layout, {2, 0, 0, 0, 2, 3});
+  layout.compute();
+  layout.check(false);
+  layout.check_headers_above_their_charts();
+  for (unsigned i : {1u, 2u, 3u})
+    EXPECT_EQ(layout.mapping[i], UINT_MAX);
+}
+
+TEST(InterfaceGroupedLayout, TrailingDeviceWithoutChartFollowsTheLastChart) {
+  // The 50x86 preview report, excluding its shortcut row. GPU 3 has no chart:
+  // its header comes after the chart of GPU 2 rather than stacked above it.
+  GroupedLayout layout(4, 49, 86, 3, 68);
+  set_metric_counts(layout, {2, 3, 1, 0});
+  layout.compute();
+  layout.check(false);
+  layout.check_headers_above_their_charts();
+  ASSERT_EQ(layout.plots.size(), 3u);
+  EXPECT_EQ(layout.mapping[3], UINT_MAX);
+  EXPECT_TRUE(check_window_below(layout.headers[3], layout.plots[2]));
+}
+
+TEST(InterfaceGroupedLayout, DeviceWithoutChartLeavesNoEmptyChartSpace) {
+  // The 52x138 preview report, excluding its shortcut row. GPU 1 has no
+  // chart: rather than an empty space beside the chart of GPU 0, that chart
+  // takes the whole width and GPU 1 follows it.
+  GroupedLayout layout(4, 51, 138, 3, 68);
+  set_metric_counts(layout, {2, 0, 2, 2});
+  layout.compute();
+  layout.check(false);
+  layout.check_headers_above_their_charts();
+  ASSERT_EQ(layout.plots.size(), 3u);
+  EXPECT_EQ(layout.mapping[1], UINT_MAX);
+  EXPECT_GE(layout.plots[0].sizeX, 137u);
+  EXPECT_TRUE(check_window_below(layout.headers[1], layout.plots[0]));
+  EXPECT_TRUE(check_window_below(layout.headers[2], layout.headers[1]));
+  for (const auto &plot : layout.plots)
+    EXPECT_GE(plot.sizeY, 11u);
+}
+
+TEST(InterfaceGroupedLayout, HeaderOnlyBandsUseTheColumnsOfTheirNeighbor) {
+  // The 44x210 preview report, excluding its shortcut row. GPU 1 has no chart
+  // and gets a band of its own: its header takes the column of GPU 2 below
+  // it, so its meters line up with the headers there, rather than the whole
+  // width.
+  GroupedLayout layout(4, 43, 210, 3, 68);
+  set_metric_counts(layout, {2, 0, 2, 2});
+  layout.compute();
+  layout.check(false);
+  layout.check_headers_above_their_charts();
+  EXPECT_EQ(layout.headers[1].posX, layout.headers[2].posX);
+  EXPECT_EQ(layout.headers[1].sizeX, layout.headers[2].sizeX);
+  EXPECT_LT(layout.headers[2].sizeX, layout.screen.sizeX);
+  EXPECT_TRUE(check_window_below(layout.headers[2], layout.headers[1]));
+
+  // A header-only band after the last chart takes the columns of the band
+  // above it instead.
+  GroupedLayout trailing(4, 49, 86, 3, 68);
+  set_metric_counts(trailing, {2, 3, 1, 0});
+  trailing.compute();
+  trailing.check(false);
+  EXPECT_EQ(trailing.headers[3].posX, trailing.headers[2].posX);
+  EXPECT_EQ(trailing.headers[3].sizeX, trailing.headers[2].sizeX);
+}
+
+TEST(InterfaceGroupedLayout, CenteredHeadersStayAboveTheirCharts) {
+  // Uneven chart widths: no header may end up in a column beside its chart.
+  GroupedLayout layout(8, 36, 313, 5, 68);
+  set_metric_counts(layout, {2, 1, 1, 2, 1, 1, 3, 4});
+  layout.compute();
+  layout.check(false);
+  layout.check_headers_above_their_charts();
+}
+
+TEST(InterfaceGroupedLayout, ChartsAreNotMergedBeyondTheCompactLayout) {
+  GroupedLayout grouped(12, 43, 186, 3, 68);
+  set_metric_counts(grouped, {1, 2, 2, 1, 4, 1, 4, 4, 1, 4, 2, 1});
+  GroupedLayout original = grouped;
+  grouped.compute();
+  original.compute(false);
+  grouped.check(false);
+  EXPECT_EQ(original.plots.size(), 12u);
+  EXPECT_EQ(grouped.plots.size(), original.plots.size());
+}
+
+TEST(InterfaceGroupedLayout, MixedMetricCountsKeepChartsAndHeaders) {
+  // Uneven metric counts give uneven chart widths, which drive the band
+  // placement and the merges. Bands keep every header above its own chart;
+  // only the compact fallback may not.
+  unsigned seed = 12345;
+  auto next = [&seed](unsigned range) {
+    seed = seed * 1103515245u + 12345u;
+    return (seed >> 16) % range;
+  };
+  for (unsigned iteration = 0; iteration < 20000; ++iteration) {
+    unsigned devices = 1 + next(16), rows = 8 + next(90), cols = 30 + next(330);
+    unsigned header_rows = 3 + next(4), header_cols = 55 + next(30);
+    GroupedLayout grouped(devices, rows, cols, header_rows, header_cols);
+    grouped.hide_processes = next(3) == 0;
+    for (auto &option : grouped.options)
+      option.to_draw = (1 << next(5)) - 1;
+    SCOPED_TRACE(::testing::Message() << devices << " devices, terminal " << rows << "x" << cols << ", header "
+                                      << header_rows << "x" << header_cols << ", hide processes "
+                                      << grouped.hide_processes << ", iteration " << iteration);
+    GroupedLayout original = grouped;
+    grouped.compute();
+    original.compute(false);
+    grouped.check(false);
+    EXPECT_GE(grouped.plots.size(), original.plots.size());
+    // The compact fallback keeps the charts and header slots. Any
+    // other layout is made of bands, single ones included.
+    bool compact_fallback = grouped.plots.size() == original.plots.size();
+    for (unsigned i = 0; i < grouped.plots.size() && compact_fallback; ++i)
+      compact_fallback = same_window(grouped.plots[i], original.plots[i]);
+    for (const auto &header : grouped.headers)
+      compact_fallback &= std::any_of(original.headers.begin(), original.headers.end(),
+                                      [&](const auto &slot) { return same_window(header, slot); });
+    if (!compact_fallback)
+      grouped.check_headers_above_their_charts();
+    ASSERT_FALSE(::testing::Test::HasFailure());
+  }
+}
+
+namespace {
+
+// History columns of the narrowest line of the charts
+unsigned narrowest_series_cols(const GroupedLayout &layout) {
+  unsigned narrowest = UINT_MAX;
+  for (unsigned i = 0; i < layout.options.size(); ++i)
+    if (layout.mapping[i] < layout.plots.size())
+      narrowest = std::min(narrowest, (layout.plots[layout.mapping[i]].sizeX - 5) /
+                                          plot_count_draw_info(layout.options[i].to_draw));
+  return narrowest;
+}
+
+} // namespace
+
+TEST(InterfaceGroupedLayout, PrefersWideChartsToTallerOnes) {
+  // One metric: one band of five charts reaches the preferred height but
+  // leaves 10 history columns; two bands (three charts above two) are
+  // shorter but leave 20.
+  GroupedLayout one(5, 49, 76, 3, 76);
+  for (auto &option : one.options)
+    option.to_draw = 1;
+  one.compute();
+  one.check(false);
+  one.check_headers_above_their_charts();
+  ASSERT_EQ(one.plots.size(), 5u);
+  EXPECT_GE(narrowest_series_cols(one), 18u);
+  EXPECT_EQ(one.plots[0].posY, one.plots[2].posY);
+  EXPECT_EQ(one.plots[3].posY, one.plots[4].posY);
+  EXPECT_LT(one.plots[0].posY, one.plots[3].posY);
+  // Two metrics: three charts per band leave each line 10 columns, two per
+  // band 16, so three bands of 7-row charts (two, two and one) win.
+  for (unsigned rows : {49u, 50u}) {
+    SCOPED_TRACE(rows);
+    GroupedLayout two(5, rows, 76, 3, 76);
+    two.compute();
+    two.check(false);
+    two.check_headers_above_their_charts();
+    ASSERT_EQ(two.plots.size(), 5u);
+    EXPECT_GE(narrowest_series_cols(two), 16u);
+    EXPECT_EQ(two.plots[0].posY, two.plots[1].posY);
+    EXPECT_EQ(two.plots[2].posY, two.plots[3].posY);
+    EXPECT_LT(two.plots[1].posY, two.plots[2].posY);
+    EXPECT_LT(two.plots[3].posY, two.plots[4].posY);
+  }
+}
+
+TEST(InterfaceGroupedLayout, RandomLayoutsKeepTheMostHistoryColumns) {
+  // With m metrics on every device and headers too wide to sit side by side,
+  // a band of k charts gives each line floor((cols - 5k) / k) / m columns of
+  // history. The layout must reach the most of them any band size fitting
+  // with 7-row charts reaches (up to 18), and among those band sizes, the
+  // tallest charts (up to the preferred 11 rows).
+  unsigned seed = 4242;
+  auto next = [&seed](unsigned range) {
+    seed = seed * 1103515245u + 12345u;
+    return (seed >> 16) % range;
+  };
+  unsigned checked = 0;
+  for (unsigned iteration = 0; iteration < 20000; ++iteration) {
+    unsigned devices = 1 + next(16), rows = 8 + next(100), cols = 23 + next(250), metrics = 1 + next(4);
+    unsigned header_rows = 1 + next(6), header_cols = cols / 2 + 1 + next(cols - cols / 2);
+    GroupedLayout grouped(devices, rows, cols, header_rows, header_cols);
+    grouped.hide_processes = next(3) == 0;
+    for (auto &option : grouped.options)
+      option.to_draw = (1 << metrics) - 1;
+    SCOPED_TRACE(::testing::Message() << devices << " devices, " << metrics << " metrics, terminal " << rows << "x"
+                                      << cols << ", header " << header_rows << "x" << header_cols << ", hide processes "
+                                      << grouped.hide_processes << ", iteration " << iteration);
+    grouped.compute();
+    grouped.check(false);
+    unsigned process_rows = grouped.hide_processes ? 0 : 1 + std::max(5u, std::min(rows / 4, devices * 3));
+    unsigned best_series = 0, best_height = 0;
+    for (unsigned k = 1; k <= devices && 5 * k < cols; ++k) {
+      unsigned series = std::min(18u, (cols - 5 * k) / k / metrics), bands = (devices + k - 1) / k;
+      if (series < 10 || rows < process_rows + header_rows * devices + bands * 7)
+        continue;
+      unsigned height = std::min(11u, (rows - process_rows - header_rows * devices) / bands);
+      if (series > best_series || (series == best_series && height > best_height)) {
+        best_series = series;
+        best_height = height;
+      }
+    }
+    if (!best_series)
+      continue;
+    checked++;
+    grouped.check_headers_above_their_charts();
+    ASSERT_EQ(grouped.plots.size(), devices);
+    EXPECT_GE(narrowest_series_cols(grouped), best_series);
+    for (const auto &plot : grouped.plots)
+      EXPECT_GE(plot.sizeY, best_height);
+    ASSERT_FALSE(::testing::Test::HasFailure());
+  }
+  EXPECT_GT(checked, 1000u);
+}
+
+TEST(InterfaceGroupedLayout, HeaderBlocksFallBackWhenMinimumPlotsWouldNotFit) {
+  GroupedLayout grouped(5, 38, 95, 3, 31);
+  for (auto &option : grouped.options)
+    option.to_draw = plot_npu_default_draw_info();
+  GroupedLayout original = grouped;
+  grouped.compute();
+  original.compute(false);
+  grouped.check(false);
+  ASSERT_EQ(grouped.plots.size(), 5u);
+  EXPECT_EQ(grouped.mapping, original.mapping);
+  // Three plot rows need three header rows, but only two fit along with the
+  // minimum chart heights. Retain the compact geometry and nearest matching.
+  for (unsigned i = 0; i < grouped.plots.size(); ++i) {
+    EXPECT_EQ(grouped.plots[i].posY, original.plots[i].posY);
+    EXPECT_EQ(grouped.plots[i].sizeY, 7u);
+  }
+  for (const auto &header : grouped.headers) {
+    EXPECT_TRUE(std::any_of(original.headers.begin(), original.headers.end(), [&](const auto &slot) {
+      return header.posX == slot.posX && header.posY == slot.posY && header.sizeX == slot.sizeX &&
+             header.sizeY == slot.sizeY;
+    }));
+  }
+}
+
+namespace {
+
+// Build a gpuinfo_static_info with valid max PCIe gen / width fields.
+struct gpuinfo_static_info make_static_info(unsigned gen, unsigned width) {
+  struct gpuinfo_static_info info = {};
+  SET_GPUINFO_STATIC(&info, max_pcie_gen, gen);
+  SET_GPUINFO_STATIC(&info, max_pcie_link_width, width);
+  return info;
+}
+
+} // namespace
+
+TEST(PcieUtilization, MaxBandwidthPerGeneration) {
+  // Per-lane effective rate (KB/s) multiplied by the link width.
+  struct gpuinfo_static_info gen1 = make_static_info(1, 16);
+  struct gpuinfo_static_info gen2 = make_static_info(2, 16);
+  struct gpuinfo_static_info gen3 = make_static_info(3, 16);
+  struct gpuinfo_static_info gen4 = make_static_info(4, 16);
+  struct gpuinfo_static_info gen5 = make_static_info(5, 16);
+  struct gpuinfo_static_info gen6 = make_static_info(6, 16);
+  struct gpuinfo_static_info gen5x4 = make_static_info(5, 4);
+  EXPECT_EQ(pcie_max_bandwidth_kbs(&gen1), 250000u * 16u);
+  EXPECT_EQ(pcie_max_bandwidth_kbs(&gen2), 500000u * 16u);
+  EXPECT_EQ(pcie_max_bandwidth_kbs(&gen3), 984600u * 16u);
+  EXPECT_EQ(pcie_max_bandwidth_kbs(&gen4), 1969000u * 16u);
+  EXPECT_EQ(pcie_max_bandwidth_kbs(&gen5), 3938000u * 16u);
+  EXPECT_EQ(pcie_max_bandwidth_kbs(&gen6), 7563000u * 16u);
+  // Width scales the bandwidth linearly.
+  EXPECT_EQ(pcie_max_bandwidth_kbs(&gen5x4), 3938000u * 4u);
+}
+
+TEST(PcieUtilization, MaxBandwidthUnknownReturnsZero) {
+  // Unsupported / unknown generation.
+  struct gpuinfo_static_info gen7 = make_static_info(7, 16);
+  EXPECT_EQ(pcie_max_bandwidth_kbs(&gen7), 0u);
+  // Missing validity flags.
+  struct gpuinfo_static_info no_info = {};
+  EXPECT_EQ(pcie_max_bandwidth_kbs(&no_info), 0u);
+}
+
+TEST(PcieUtilization, LoadPercentClampsAndScales) {
+  struct gpuinfo_static_info info = make_static_info(5, 16); // 63,008,000 KB/s max
+  unsigned max_bw = 3938000u * 16u;
+  EXPECT_EQ(pcie_load_percent(0u, &info), 0u);
+  EXPECT_EQ(pcie_load_percent(max_bw / 2u, &info), 50u);
+  EXPECT_EQ(pcie_load_percent(max_bw, &info), 100u);
+  // Above the theoretical max is clamped to 100%.
+  EXPECT_EQ(pcie_load_percent(max_bw * 2u, &info), 100u);
+}
+
+TEST(PcieUtilization, LoadPercentNoMaxReturnsZero) {
+  struct gpuinfo_static_info no_info = {};
+  EXPECT_EQ(pcie_load_percent(1000000u, &no_info), 0u);
+}
+
+TEST(BusyUsage, ScalesAndRounds) {
+  const uint64_t second = UINT64_C(1000000000);
+  EXPECT_EQ(busy_usage_from_time_usage_round(0, 0, second), 0u);
+  EXPECT_EQ(busy_usage_from_time_usage_round(second / 2, 0, second), 50u);
+  EXPECT_EQ(busy_usage_from_time_usage_round(3 * second + 994000000, 3 * second, second), 99u);
+  EXPECT_EQ(busy_usage_from_time_usage_round(3 * second + 996000000, 3 * second, second), 100u);
+  EXPECT_EQ(busy_usage_from_time_usage_round(second, 0, second), 100u);
+}
+
+TEST(BusyUsage, ClampsBusyTimeLongerThanInterval) {
+  // i915 accounts the busy time in chunks: a fully busy engine can report e.g. 1.16s over a 1s interval.
+  const uint64_t second = UINT64_C(1000000000);
+  EXPECT_EQ(busy_usage_from_time_usage_round(second + 160000000, 0, second), 100u);
+  EXPECT_EQ(busy_usage_from_time_usage_round(UINT64_C(10) * second, 0, second), 100u);
+}
+
+TEST(BusyUsage, ZeroIntervalReturnsZero) {
+  // No elapsed time means no measurable rate; must not divide by zero.
+  EXPECT_EQ(busy_usage_from_time_usage_round(0, 0, 0), 0u);
+  EXPECT_EQ(busy_usage_from_time_usage_round(UINT64_C(1000000), 0, 0), 0u);
+}
+
+TEST(InterfaceOptions, NpuDefaultPlotsRespectMaxLines) {
+  plot_info_to_draw npu = plot_npu_default_draw_info();
+  // The NPU defaults add HVX/HMX on top of the GPU defaults.
+  EXPECT_TRUE(plot_isset_draw_info(plot_hvx_util_rate, npu));
+  EXPECT_TRUE(plot_isset_draw_info(plot_hmx_util_rate, npu));
+  // They must never exceed the number of plot lines nvtop can draw.
+  EXPECT_LE(plot_count_draw_info(npu), MAX_LINES_PER_PLOT);
+}
+
+TEST(InterfaceOptions, AddingManyPlotsRespectsMaxLines) {
+  // Mirrors loading a config file that selects more metrics than can be drawn.
+  plot_info_to_draw to_draw = 0;
+  for (int i = plot_gpu_rate; i < plot_information_count; ++i)
+    to_draw = plot_add_draw_info((enum plot_information)i, to_draw);
+  EXPECT_LE(plot_count_draw_info(to_draw), MAX_LINES_PER_PLOT);
+}
+
+TEST(InterfaceOptions, ProcessingUnitNames) {
+  EXPECT_STREQ(processing_unit_name(gpu_processing_unit_gpu), "GPU");
+  EXPECT_STREQ(processing_unit_name(gpu_processing_unit_npu), "NPU");
+  EXPECT_STREQ(processing_unit_name(gpu_processing_unit_ppu), "PPU");
+  EXPECT_STREQ(processing_unit_name(gpu_processing_unit_hpu), "HPU");
+  // Out-of-range values fall back to the default.
+  EXPECT_STREQ(processing_unit_name((enum gpu_processing_unit)gpu_processing_unit_count), "GPU");
+}
+
+TEST(InterfaceOptions, GroupedLayoutDefaultAndConfig) {
+  char config_path[] = "interface-layout-XXXXXX";
+  int fd = mkstemp(config_path);
+  ASSERT_NE(fd, -1);
+  close(fd);
+
+  struct gpu_info gpu = {};
+  LIST_HEAD(devices);
+  list_add_tail(&gpu.list, &devices);
+  nvtop_interface_option options = {};
+  alloc_interface_options_internals(config_path, 1, &devices, &options);
+  EXPECT_TRUE(options.group_headers_with_plots);
+  ASSERT_TRUE(load_interface_options_from_config_file(1, &options));
+  EXPECT_TRUE(options.group_headers_with_plots); // An old config keeps the default.
+
+  for (bool grouped : {false, true}) {
+    options.group_headers_with_plots = grouped;
+    ASSERT_TRUE(save_interface_options_to_config_file(1, &options));
+    options.group_headers_with_plots = !grouped;
+    ASSERT_TRUE(load_interface_options_from_config_file(1, &options));
+    EXPECT_EQ(options.group_headers_with_plots, grouped);
+  }
+
+  FILE *config = fopen(config_path, "w");
+  ASSERT_NE(config, nullptr);
+  fprintf(config, "[GeneralOption]\nGroupHeadersWithPlots = invalid\n");
+  fclose(config);
+  for (bool grouped : {false, true}) {
+    options.group_headers_with_plots = grouped;
+    ASSERT_TRUE(load_interface_options_from_config_file(1, &options));
+    EXPECT_EQ(options.group_headers_with_plots, grouped);
+  }
+  free(options.gpu_specific_opts);
+  free(options.config_file_location);
+  EXPECT_EQ(std::remove(config_path), 0);
+}
+
+TEST(InterfaceOptions, PanelVisibilityConfigPreservesMetrics) {
+  char config_path[] = "interface-visibility-XXXXXX";
+  int fd = mkstemp(config_path);
+  ASSERT_NE(fd, -1);
+  close(fd);
+  struct gpu_info gpu = {};
+  LIST_HEAD(devices);
+  list_add_tail(&gpu.list, &devices);
+  nvtop_interface_option options = {};
+  alloc_interface_options_internals(config_path, 1, &devices, &options);
+  ASSERT_TRUE(load_interface_options_from_config_file(1, &options));
+  EXPECT_FALSE(options.hide_device_headers);
+  EXPECT_FALSE(options.hide_plots);
+  EXPECT_FALSE(options.hide_processes_list);
+  options.process_fields_displayed = process_default_displayed_field();
+
+  EXPECT_FALSE(options.plot_legend_values);
+  for (unsigned mask = 0; mask < 16; ++mask) {
+    options.hide_device_headers = mask & 1;
+    options.hide_plots = mask & 2;
+    options.hide_processes_list = mask & 4;
+    options.plot_legend_values = mask & 8;
+    options.gpu_specific_opts[0].to_draw = plot_default_draw_info();
+    ASSERT_TRUE(save_interface_options_to_config_file(1, &options));
+    options.hide_device_headers = !options.hide_device_headers;
+    options.hide_plots = !options.hide_plots;
+    options.hide_processes_list = !options.hide_processes_list;
+    options.plot_legend_values = !options.plot_legend_values;
+    options.gpu_specific_opts[0].to_draw = 0;
+    ASSERT_TRUE(load_interface_options_from_config_file(1, &options));
+    EXPECT_EQ(options.hide_device_headers, bool(mask & 1));
+    EXPECT_EQ(options.hide_plots, bool(mask & 2));
+    EXPECT_EQ(options.hide_processes_list, bool(mask & 4));
+    EXPECT_EQ(options.plot_legend_values, bool(mask & 8));
+    EXPECT_EQ(plot_remove_draw_info(plot_information_count, options.gpu_specific_opts[0].to_draw),
+              plot_default_draw_info());
+  }
+  FILE *config = fopen(config_path, "w");
+  ASSERT_NE(config, nullptr);
+  fprintf(config, "[GeneralOption]\nHideDeviceHeaders = invalid\nHidePlots = invalid\n");
+  fclose(config);
+  ASSERT_TRUE(load_interface_options_from_config_file(1, &options));
+  EXPECT_TRUE(options.hide_device_headers);
+  EXPECT_TRUE(options.hide_plots);
+  free(options.gpu_specific_opts);
+  free(options.config_file_location);
+  EXPECT_EQ(std::remove(config_path), 0);
+}
+
+TEST(InterfaceGroupedLayout, HiddenHeadersDoNotReserveRowsOrOverlapPanels) {
+  for (bool grouped : {false, true}) {
+    for (unsigned devices : {1u, 4u, 6u, 64u}) {
+      for (unsigned rows : {12u, 20u, 35u, 52u, 80u}) {
+        for (unsigned cols : {20u, 45u, 68u, 90u, 136u, 240u}) {
+          for (unsigned metric_count = 0; metric_count <= MAX_LINES_PER_PLOT; ++metric_count) {
+            for (bool hide_processes : {false, true}) {
+              SCOPED_TRACE(testing::Message()
+                           << "grouped " << grouped << ", GPUs " << devices << ", size " << rows << "x" << cols
+                           << ", metrics " << metric_count << ", hide processes " << hide_processes);
+              GroupedLayout layout(devices, rows, cols, 0, 68);
+              for (auto &gpu : layout.options)
+                gpu.to_draw = metric_count ? (1 << metric_count) - 1 : 0;
+              layout.hide_processes = hide_processes;
+              if (hide_processes)
+                layout.process_fields = 0;
+              layout.compute(grouped);
+              for (const auto &header : layout.headers) {
+                EXPECT_EQ(header.sizeY, 0u);
+                if (cols >= 68)
+                  EXPECT_LE(header.posX + header.sizeX, cols);
+              }
+              auto panels = layout.plots;
+              if (!window_is_empty(layout.process)) {
+                EXPECT_TRUE(check_window_inside(layout.process, layout.screen));
+                panels.push_back(layout.process);
+              }
+              EXPECT_TRUE(check_no_windows_overlap(panels));
+              for (const auto &plot : layout.plots) {
+                EXPECT_TRUE(check_window_inside(plot, layout.screen));
+                EXPECT_GE(plot.sizeY, 7u);
+                EXPECT_TRUE(check_window_below(layout.process, plot));
+              }
+              if (!layout.plots.empty())
+                EXPECT_EQ(layout.plots[0].posY, 0u);
+              else if (!hide_processes)
+                EXPECT_LE(layout.process.posY, 1u);
+              if (hide_processes)
+                EXPECT_TRUE(window_is_empty(layout.process));
+              EXPECT_EQ(layout.setup.posY, 0u);
+              EXPECT_TRUE(check_window_inside(layout.setup, layout.screen));
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(InterfaceOptions, DynamicMemoryUnitsConfig) {
+  char config_path[] = "interface-options-XXXXXX";
+  int fd = mkstemp(config_path);
+  ASSERT_NE(fd, -1);
+  close(fd);
+
+  nvtop_interface_option options = {};
+  options.config_file_location = config_path;
+  interface_set_process_sort(&options, process_memory);
+  options.process_fields_displayed = process_default_displayed_field();
+  options.dynamic_memory_units = true;
+
+  ASSERT_TRUE(save_interface_options_to_config_file(0, &options));
+  options.dynamic_memory_units = false;
+  ASSERT_TRUE(load_interface_options_from_config_file(0, &options));
+  EXPECT_TRUE(options.dynamic_memory_units);
+
+  EXPECT_EQ(std::remove(config_path), 0);
+}
+
+TEST(InterfaceOptions, ProcessSortSelection) {
+  nvtop_interface_option options = {};
+  options.process_fields_displayed = process_default_displayed_field();
+  interface_set_process_sort(&options, process_memory);
+  interface_toggle_process_sort(&options, process_gpu_id);
+  interface_toggle_process_sort(&options, process_type);
+  EXPECT_EQ(interface_process_sort_priority(&options, process_memory), 1u);
+  EXPECT_EQ(interface_process_sort_priority(&options, process_gpu_id), 2u);
+  EXPECT_EQ(interface_process_sort_priority(&options, process_type), 3u);
+  interface_toggle_process_sort(&options, process_memory);
+  EXPECT_EQ(interface_process_sort_priority(&options, process_gpu_id), 1u);
+  EXPECT_EQ(interface_process_sort_priority(&options, process_type), 2u);
+  interface_toggle_process_sort(&options, process_type);
+  interface_toggle_process_sort(&options, process_gpu_id);
+  EXPECT_EQ(options.process_sort_count, 1u); // The last key cannot be toggled off.
+  EXPECT_EQ(options.process_sort_fields[0], process_gpu_id);
+  interface_toggle_process_sort(&options, process_enc_rate); // Hidden fields cannot be selected.
+  EXPECT_EQ(options.process_sort_count, 1u);
+
+  options.process_fields_displayed = (1 << process_field_count) - 1;
+  interface_set_process_sort(&options, process_pid);
+  for (int field = process_user; field < process_field_count; ++field)
+    interface_toggle_process_sort(&options, static_cast<enum process_field>(field));
+  EXPECT_EQ(options.process_sort_count, static_cast<unsigned>(process_field_count));
+  EXPECT_EQ(interface_process_sort_priority(&options, process_command), 11u);
+  options.process_fields_displayed = process_remove_field_to_display(process_gpu_id, options.process_fields_displayed);
+  interface_normalize_process_sort(&options, options.process_fields_displayed);
+  EXPECT_EQ(options.process_sort_count, 10u);
+  EXPECT_EQ(interface_process_sort_priority(&options, process_gpu_id), 0u);
+  EXPECT_EQ(interface_process_sort_priority(&options, process_type), 3u);
+  EXPECT_EQ(interface_process_sort_priority(&options, process_command), 10u);
+  interface_normalize_process_sort(&options, 0);
+  EXPECT_EQ(options.process_sort_count, 0u);
+  interface_normalize_process_sort(&options, process_add_field_to_display(process_user, 0));
+  EXPECT_EQ(options.process_sort_count, 1u);
+  EXPECT_EQ(options.process_sort_fields[0], process_user);
+}
+
+TEST(InterfaceOptions, ProcessSortMove) {
+  nvtop_interface_option options = {};
+  options.process_fields_displayed = process_default_displayed_field();
+  interface_set_process_sort(&options, process_memory);
+  interface_toggle_process_sort(&options, process_gpu_id);
+  interface_toggle_process_sort(&options, process_cpu_usage);
+  auto keys = [&] {
+    return std::vector<enum process_field>(options.process_sort_fields,
+                                           options.process_sort_fields + options.process_sort_count);
+  };
+  using V = std::vector<enum process_field>;
+  interface_move_process_sort(&options, process_cpu_usage, true);
+  EXPECT_EQ(keys(), (V{process_memory, process_cpu_usage, process_gpu_id}));
+  interface_move_process_sort(&options, process_cpu_usage, true);
+  EXPECT_EQ(keys(), (V{process_cpu_usage, process_memory, process_gpu_id}));
+  // The first key cannot go higher, nor the last lower, nor an unselected one move.
+  interface_move_process_sort(&options, process_cpu_usage, true);
+  interface_move_process_sort(&options, process_gpu_id, false);
+  interface_move_process_sort(&options, process_pid, true);
+  EXPECT_EQ(keys(), (V{process_cpu_usage, process_memory, process_gpu_id}));
+  interface_move_process_sort(&options, process_memory, false);
+  EXPECT_EQ(keys(), (V{process_cpu_usage, process_gpu_id, process_memory}));
+}
+
+TEST(InterfaceOptions, ProcessSortConfig) {
+  char config_path[] = "/tmp/interface-process-sort-XXXXXX";
+  int fd = mkstemp(config_path);
+  ASSERT_NE(fd, -1);
+  close(fd);
+  nvtop_interface_option options = {};
+  options.config_file_location = config_path;
+  options.process_fields_displayed = process_default_displayed_field();
+  interface_set_process_sort(&options, process_memory);
+  for (const char *value : {"memory", "gpuId, memory , pId"}) {
+    FILE *config = fopen(config_path, "w");
+    ASSERT_NE(config, nullptr);
+    fprintf(config, "[ProcessListOption]\nSortBy = %s\n", value);
+    fclose(config);
+    ASSERT_TRUE(load_interface_options_from_config_file(0, &options));
+    unsigned expected_count = value[0] == 'm' ? 1 : 3;
+    EXPECT_EQ(options.process_sort_count, expected_count);
+    EXPECT_EQ(options.process_sort_fields[0], expected_count == 1 ? process_memory : process_gpu_id);
+    if (expected_count == 3) {
+      EXPECT_EQ(options.process_sort_fields[1], process_memory);
+      EXPECT_EQ(options.process_sort_fields[2], process_pid);
+    }
+    ASSERT_TRUE(save_interface_options_to_config_file(0, &options));
+    interface_set_process_sort(&options, process_user);
+    ASSERT_TRUE(load_interface_options_from_config_file(0, &options));
+    EXPECT_EQ(options.process_sort_count, expected_count);
+    EXPECT_EQ(options.process_sort_fields[0], expected_count == 1 ? process_memory : process_gpu_id);
+  }
+  for (const char *value : {"gpuId,,memory", "gpuId,", ",memory", "gpuId,gpuId", "gpuId,unknown", "none,memory", ""}) {
+    SCOPED_TRACE(value);
+    FILE *config = fopen(config_path, "w");
+    ASSERT_NE(config, nullptr);
+    fprintf(config, "[ProcessListOption]\nSortBy = %s\n", value);
+    fclose(config);
+    ASSERT_TRUE(load_interface_options_from_config_file(0, &options));
+    EXPECT_EQ(options.process_sort_count, 3u);
+    EXPECT_EQ(options.process_sort_fields[0], process_gpu_id);
+    EXPECT_EQ(options.process_sort_fields[1], process_memory);
+    EXPECT_EQ(options.process_sort_fields[2], process_pid);
+  }
+  const struct {
+    const char *shown;
+    enum process_field expected;
+  } visibility[] = {{"memory", process_memory}, {"user", process_user}, {"none", process_field_count}};
+  for (const auto &entry : visibility) {
+    FILE *config = fopen(config_path, "w");
+    ASSERT_NE(config, nullptr);
+    fprintf(config, "[ProcessListOption]\nSortBy = gpuId,memory,pId\nDisplayField = %s\n", entry.shown);
+    fclose(config);
+    options.process_fields_displayed = 0;
+    ASSERT_TRUE(load_interface_options_from_config_file(0, &options));
+    EXPECT_EQ(options.process_sort_count, entry.expected == process_field_count ? 0u : 1u);
+    if (options.process_sort_count)
+      EXPECT_EQ(options.process_sort_fields[0], entry.expected);
+    ASSERT_TRUE(save_interface_options_to_config_file(0, &options));
+    options.process_fields_displayed = 0;
+    interface_set_process_sort(&options, process_pid);
+    ASSERT_TRUE(load_interface_options_from_config_file(0, &options));
+    EXPECT_EQ(options.process_sort_count, entry.expected == process_field_count ? 0u : 1u);
+  }
+  EXPECT_EQ(std::remove(config_path), 0);
+}
+
+TEST(InterfaceOptions, HiddenUsersConfig) {
+  char config_path[] = "/tmp/interface-hidden-users-XXXXXX";
+  int fd = mkstemp(config_path);
+  ASSERT_NE(fd, -1);
+  close(fd);
+
+  nvtop_interface_option options = {};
+  options.config_file_location = config_path;
+  interface_set_process_sort(&options, process_memory);
+  options.process_fields_displayed = process_default_displayed_field();
+  const struct {
+    const char *input;
+    const char *expected;
+  } lists[] = {{"root,demo", "root,demo"},
+               {" root ,\t demo \t", "root,demo"},
+               {"demo", "demo"},
+               {"", ""},
+               {" \t ", ""}};
+  for (const auto &entry : lists) {
+    SCOPED_TRACE(entry.input);
+    FILE *config = fopen(config_path, "w");
+    ASSERT_NE(config, nullptr);
+    fprintf(config, "[ProcessListOption]\nHideUsers = %s\n", entry.input);
+    fclose(config);
+    snprintf(options.hide_user_names, sizeof(options.hide_user_names), "old");
+    ASSERT_TRUE(load_interface_options_from_config_file(0, &options));
+    EXPECT_STREQ(options.hide_user_names, entry.expected);
+    ASSERT_TRUE(save_interface_options_to_config_file(0, &options));
+    snprintf(options.hide_user_names, sizeof(options.hide_user_names), "old");
+    ASSERT_TRUE(load_interface_options_from_config_file(0, &options));
+    EXPECT_STREQ(options.hide_user_names, entry.expected);
+  }
+
+  // The full 255-character setting must survive the INI parser's line buffer.
+  std::string longest(sizeof(options.hide_user_names) - 1, 'a');
+  ASSERT_TRUE(interface_set_hidden_users(&options, longest.c_str()));
+  interface_keep_process_filters_for_saving(&options); // As setup does.
+  ASSERT_TRUE(save_interface_options_to_config_file(0, &options));
+  options.hide_user_names[0] = '\0';
+  ASSERT_TRUE(load_interface_options_from_config_file(0, &options));
+  EXPECT_STREQ(options.hide_user_names, longest.c_str());
+
+  EXPECT_EQ(std::remove(config_path), 0);
+}
+
+TEST(InterfaceOptions, ConfigLineEndingsAndBooleans) {
+  char config_path[] = "/tmp/interface-config-lines-XXXXXX";
+  int fd = mkstemp(config_path);
+  ASSERT_NE(fd, -1);
+  close(fd);
+
+  nvtop_interface_option options = {};
+  options.config_file_location = config_path;
+  // Unrecognized boolean values leave LegendValues unchanged, like other booleans.
+  for (bool current : {false, true}) {
+    FILE *config = fopen(config_path, "w");
+    ASSERT_NE(config, nullptr);
+    fprintf(config, "[ChartOption]\nLegendValues = yes\n");
+    fclose(config);
+    options.plot_legend_values = current;
+    ASSERT_TRUE(load_interface_options_from_config_file(0, &options));
+    EXPECT_EQ(options.plot_legend_values, current);
+  }
+
+  EXPECT_EQ(std::remove(config_path), 0);
+}
+
+static int count_ini_value_length(void *user, const char *, const char *, const char *value) {
+  *static_cast<size_t *>(user) = strlen(value);
+  return 1;
+}
+
+TEST(InterfaceOptions, IniLineFillingBuffer) {
+  // A line filling the parser's buffer is complete when the input ends or only
+  // its newline follows; any other continuation makes it overlong.
+  const std::string prefix = "a=";
+  const std::string line = prefix + std::string(INI_MAX_LINE - 1 - prefix.size(), 'v');
+  for (const char *ending : {"", "\n", "\r\n"}) {
+    SCOPED_TRACE(strlen(ending));
+    size_t length = 0;
+    EXPECT_EQ(ini_parse_string((line + ending).c_str(), count_ini_value_length, &length), 0);
+    EXPECT_EQ(length, line.size() - prefix.size());
+  }
+  for (const char *ending : {"v", "vv\n", "\rv"}) {
+    SCOPED_TRACE(ending);
+    size_t length = 0;
+    EXPECT_EQ(ini_parse_string((line + ending + "\nb=1\n").c_str(), count_ini_value_length, &length), 1);
+    EXPECT_EQ(length, 1u); // Only b was handled.
+  }
+}
+
+TEST(InterfaceOptions, IniLineFillingBufferFollowedByNul) {
+  // fgets keeps NUL bytes, so the lookahead after a full buffer can look empty.
+  char path[] = "/tmp/interface-ini-nul-XXXXXX";
+  int fd = mkstemp(path);
+  ASSERT_NE(fd, -1);
+  FILE *file = fdopen(fd, "w");
+  ASSERT_NE(file, nullptr);
+  const std::string line = "a=" + std::string(INI_MAX_LINE - 3, 'v');
+  fwrite(line.data(), 1, line.size(), file);
+  fwrite("\0v\nb=1\n", 1, 7, file);
+  fclose(file);
+  size_t length = 0;
+  EXPECT_EQ(ini_parse(path, count_ini_value_length, &length), 1);
+  EXPECT_EQ(length, 1u); // Only b was handled.
+  EXPECT_EQ(std::remove(path), 0);
+}
+
+TEST(InterfaceOptions, CommandLineFiltersAreNotSaved) {
+  char config_path[] = "/tmp/interface-cli-filters-XXXXXX";
+  int fd = mkstemp(config_path);
+  ASSERT_NE(fd, -1);
+  close(fd);
+  FILE *config = fopen(config_path, "w");
+  ASSERT_NE(config, nullptr);
+  // Graphics only, the opposite of the -t compute override below.
+  fprintf(config, "[ProcessListOption]\nShowGraphicalProcesses = true\nShowComputeProcesses = false\n"
+                  "FilterUser = bob\nHideUsers = root\n");
+  fclose(config);
+
+  nvtop_interface_option options = {};
+  options.config_file_location = config_path;
+  interface_set_process_sort(&options, process_memory);
+  options.process_fields_displayed = process_default_displayed_field();
+  ASSERT_TRUE(load_interface_options_from_config_file(0, &options));
+  ASSERT_TRUE(options.show_graphical_processes);
+  ASSERT_FALSE(options.show_compute_processes);
+  // Override the filters as -t compute, --user alice and -U demo do.
+  options.show_graphical_processes = false;
+  options.show_compute_processes = true;
+  ASSERT_TRUE(interface_set_filter_user(&options, "alice"));
+  ASSERT_TRUE(interface_set_hidden_users(&options, "demo"));
+  ASSERT_TRUE(save_interface_options_to_config_file(0, &options));
+  // The overrides stay in effect for this run.
+  EXPECT_FALSE(options.show_graphical_processes);
+  EXPECT_TRUE(options.show_compute_processes);
+  EXPECT_STREQ(options.filter_user_name, "alice");
+  EXPECT_STREQ(options.hide_user_names, "demo");
+
+  ASSERT_TRUE(load_interface_options_from_config_file(0, &options));
+  EXPECT_TRUE(options.show_graphical_processes);
+  EXPECT_FALSE(options.show_compute_processes);
+  EXPECT_STREQ(options.filter_user_name, "bob");
+  EXPECT_STREQ(options.hide_user_names, "root");
+  EXPECT_EQ(std::remove(config_path), 0);
+}
+
+TEST(InterfaceOptions, FilterUser) {
+  nvtop_interface_option options = {};
+  EXPECT_TRUE(interface_set_filter_user(&options, "  alice\t"));
+  EXPECT_STREQ(options.filter_user_name, "alice");
+  std::string longest(sizeof(options.filter_user_name) - 1, 'a');
+  EXPECT_TRUE(interface_set_filter_user(&options, longest.c_str()));
+  EXPECT_STREQ(options.filter_user_name, longest.c_str());
+  for (const std::string &input :
+       {std::string("bob demo"), std::string("bob\x01"), std::string(sizeof(options.filter_user_name), 'a')}) {
+    SCOPED_TRACE(input);
+    EXPECT_FALSE(interface_set_filter_user(&options, input.c_str()));
+    EXPECT_STREQ(options.filter_user_name, longest.c_str());
+  }
+  EXPECT_TRUE(interface_set_filter_user(&options, " "));
+  EXPECT_STREQ(options.filter_user_name, "");
+}
+
+TEST(InterfaceOptions, InvalidHiddenUsersConfigKeepsCurrent) {
+  char config_path[] = "/tmp/interface-invalid-hidden-users-XXXXXX";
+  int fd = mkstemp(config_path);
+  ASSERT_NE(fd, -1);
+  close(fd);
+
+  nvtop_interface_option options = {};
+  options.config_file_location = config_path;
+  interface_set_process_sort(&options, process_memory);
+  options.process_fields_displayed = process_default_displayed_field();
+  const std::vector<std::string> invalid_lists = {
+      "root,,demo", ",demo", "demo,", "demo, ", "root demo", "root, \t,demo", "root\tdemo", "root\x01",
+      std::string(sizeof(options.hide_user_names), 'a'),
+      std::string(sizeof(options.hide_user_names) - 1, 'a') + ",demo",
+      // The parser must reject the whole physical line, not accept its prefix.
+      "root" + std::string(600, ' ') + "demo"};
+  for (const char *current : {"", "demo"}) {
+    for (const auto &input : invalid_lists) {
+      SCOPED_TRACE(input);
+      snprintf(options.hide_user_names, sizeof(options.hide_user_names), "%s", current);
+      EXPECT_FALSE(interface_set_hidden_users(&options, input.c_str()));
+      EXPECT_STREQ(options.hide_user_names, current);
+      FILE *config = fopen(config_path, "w");
+      ASSERT_NE(config, nullptr);
+      fprintf(config, "[ProcessListOption]\nHideUsers = %s\nShowComputeProcesses = false\n", input.c_str());
+      fclose(config);
+      options.show_compute_processes = true;
+      ASSERT_TRUE(load_interface_options_from_config_file(0, &options));
+      EXPECT_STREQ(options.hide_user_names, current);
+      EXPECT_FALSE(options.show_compute_processes);
+    }
+  }
+
+  EXPECT_EQ(std::remove(config_path), 0);
+}
+
+TEST(InterfaceOptions, GraphStyleNames) {
+  char config_path[] = "interface-graph-style-names-XXXXXX";
+  int fd = mkstemp(config_path);
+  ASSERT_NE(fd, -1);
+  close(fd);
+
+  nvtop_interface_option options = {};
+  options.config_file_location = config_path;
+  const struct {
+    const char *name;
+    enum nvtop_plot_style style;
+  } names[] = {{"legacy", nvtop_plot_style_line}, {"fine", nvtop_plot_style_braille}};
+  for (const auto &entry : names) {
+    FILE *config = fopen(config_path, "w");
+    ASSERT_NE(config, nullptr);
+    fprintf(config, "[ChartOption]\nGraphStyle = %s\n", entry.name);
+    fclose(config);
+    options.plot_style = entry.style == nvtop_plot_style_line ? nvtop_plot_style_braille : nvtop_plot_style_line;
+    ASSERT_TRUE(load_interface_options_from_config_file(0, &options));
+    EXPECT_EQ(options.plot_style, entry.style) << entry.name;
+  }
+
+  EXPECT_EQ(std::remove(config_path), 0);
+}
+
+TEST(InterfaceOptions, GraphStyleConfig) {
+  char config_path[] = "interface-graph-style-XXXXXX";
+  int fd = mkstemp(config_path);
+  ASSERT_NE(fd, -1);
+  close(fd);
+
+  nvtop_interface_option options = {};
+  options.config_file_location = config_path;
+  interface_set_process_sort(&options, process_memory);
+  options.process_fields_displayed = process_default_displayed_field();
+  options.plot_style = nvtop_plot_style_line;
+
+  ASSERT_TRUE(save_interface_options_to_config_file(0, &options));
+  options.plot_style = nvtop_plot_style_braille;
+  ASSERT_TRUE(load_interface_options_from_config_file(0, &options));
+  EXPECT_EQ(options.plot_style, nvtop_plot_style_line);
+
+  EXPECT_EQ(std::remove(config_path), 0);
+}
+
+TEST(InterfaceOptions, MeterStyleConfig) {
+  char config_path[] = "interface-meter-style-XXXXXX";
+  int fd = mkstemp(config_path);
+  ASSERT_NE(fd, -1);
+  close(fd);
+
+  nvtop_interface_option options = {};
+  options.config_file_location = config_path;
+  interface_set_process_sort(&options, process_memory);
+  options.process_fields_displayed = process_default_displayed_field();
+  options.meter_style = nvtop_meter_style_legacy;
+
+  ASSERT_TRUE(save_interface_options_to_config_file(0, &options));
+  options.meter_style = nvtop_meter_style_graphical;
+  ASSERT_TRUE(load_interface_options_from_config_file(0, &options));
+  EXPECT_EQ(options.meter_style, nvtop_meter_style_legacy);
+
+  EXPECT_EQ(std::remove(config_path), 0);
+}
+
+TEST(InterfaceOptions, MeterLevelsAndEffectiveLoadConfig) {
+  char config_path[] = "interface-meter-levels-XXXXXX";
+  int fd = mkstemp(config_path);
+  ASSERT_NE(fd, -1);
+  close(fd);
+
+  nvtop_interface_option options = {};
+  options.config_file_location = config_path;
+  interface_set_process_sort(&options, process_memory);
+  options.process_fields_displayed = process_default_displayed_field();
+  options.meter_levels = {.yellow = false, .red = true, .yellow_from = 35, .red_from = 100};
+  options.meter_effective_load = false;
+
+  ASSERT_TRUE(save_interface_options_to_config_file(0, &options));
+  options.meter_levels = {.yellow = true, .red = false, .yellow_from = 75, .red_from = 90};
+  options.meter_effective_load = true;
+  ASSERT_TRUE(load_interface_options_from_config_file(0, &options));
+  EXPECT_FALSE(options.meter_effective_load);
+  EXPECT_FALSE(options.meter_levels.yellow);
+  EXPECT_TRUE(options.meter_levels.red);
+  EXPECT_EQ(options.meter_levels.yellow_from, 35u);
+  EXPECT_EQ(options.meter_levels.red_from, 100u);
+
+  // Levels that are not percentages keep the current ones.
+  FILE *config = fopen(config_path, "w");
+  ASSERT_NE(config, nullptr);
+  fprintf(config, "[HeaderOption]\nMeterYellowFrom = 101\nMeterRedFrom = 50%%\nMeterYellow = maybe\n");
+  fclose(config);
+  ASSERT_TRUE(load_interface_options_from_config_file(0, &options));
+  EXPECT_FALSE(options.meter_levels.yellow);
+  EXPECT_EQ(options.meter_levels.yellow_from, 35u);
+  EXPECT_EQ(options.meter_levels.red_from, 100u);
+
+  EXPECT_EQ(std::remove(config_path), 0);
+}
+
+TEST(InterfaceOptions, InvalidGraphStyleConfigKeepsCurrent) {
+  char config_path[] = "interface-invalid-graph-XXXXXX";
+  int fd = mkstemp(config_path);
+  ASSERT_NE(fd, -1);
+  close(fd);
+
+  FILE *config = fopen(config_path, "w");
+  ASSERT_NE(config, nullptr);
+  fprintf(config, "[ChartOption]\nGraphStyle = garbage\n");
+  fclose(config);
+
+  nvtop_interface_option options = {};
+  options.config_file_location = config_path;
+  options.plot_style = nvtop_plot_style_braille;
+
+  ASSERT_TRUE(load_interface_options_from_config_file(0, &options));
+  EXPECT_EQ(options.plot_style, nvtop_plot_style_braille);
+
+  EXPECT_EQ(std::remove(config_path), 0);
+}
+
+TEST(InterfaceOptions, InvalidMeterStyleConfigKeepsCurrent) {
+  char config_path[] = "interface-invalid-meter-XXXXXX";
+  int fd = mkstemp(config_path);
+  ASSERT_NE(fd, -1);
+  close(fd);
+
+  FILE *config = fopen(config_path, "w");
+  ASSERT_NE(config, nullptr);
+  fprintf(config, "[HeaderOption]\nMeterStyle = garbage\n");
+  fclose(config);
+
+  nvtop_interface_option options = {};
+  options.config_file_location = config_path;
+  options.meter_style = nvtop_meter_style_graphical;
+
+  ASSERT_TRUE(load_interface_options_from_config_file(0, &options));
+  EXPECT_EQ(options.meter_style, nvtop_meter_style_graphical);
+
+  EXPECT_EQ(std::remove(config_path), 0);
+}
+
+TEST(InterfaceOptions, UnmonitoredGpusDropStaleProcesses) {
+  // An unmonitored GPU is no longer refreshed, so its process entries would
+  // otherwise keep pointers to process-cache strings freed by later refreshes.
+  // They must be dropped when monitoring is disabled.
+  struct gpu_info monitored = {};
+  struct gpu_info unmonitored = {};
+  monitored.processes_count = 3;
+  unmonitored.processes_count = 2;
+
+  LIST_HEAD(monitored_gpus);
+  LIST_HEAD(non_monitored_gpus);
+  list_add_tail(&monitored.list, &monitored_gpus);
+  list_add_tail(&unmonitored.list, &non_monitored_gpus);
+
+  nvtop_interface_option options = {};
+  options.gpu_specific_opts = static_cast<nvtop_interface_gpu_opts *>(calloc(2, sizeof(*options.gpu_specific_opts)));
+  ASSERT_NE(options.gpu_specific_opts, nullptr);
+  options.gpu_specific_opts[0].doNotMonitor = false;
+  options.gpu_specific_opts[1].doNotMonitor = true;
+
+  EXPECT_EQ(interface_check_and_fix_monitored_gpus(2, &monitored_gpus, &non_monitored_gpus, &options), 1u);
+  EXPECT_EQ(monitored.processes_count, 3u);
+  EXPECT_EQ(unmonitored.processes_count, 0u);
+
+  // Re-monitoring must not resurrect the dropped entries before the next refresh.
+  options.gpu_specific_opts[1].doNotMonitor = false;
+  EXPECT_EQ(interface_check_and_fix_monitored_gpus(2, &monitored_gpus, &non_monitored_gpus, &options), 2u);
+  EXPECT_EQ(unmonitored.processes_count, 0u);
+
+  free(options.gpu_specific_opts);
+}
+
+namespace {
+
+// Builds the gpu_specific_opts of the given devices, the first num_monitored
+// being the monitored ones, and returns their SR-IOV root numbers.
+std::vector<int> sriov_roots(std::vector<struct gpu_info> &gpus, unsigned num_monitored, bool *has_monitored_vf) {
+  std::vector<nvtop_interface_gpu_opts> opts(gpus.size());
+  for (size_t i = 0; i < gpus.size(); ++i) {
+    opts[i].linkedGpu = &gpus[i];
+    opts[i].doNotMonitor = i >= num_monitored;
+  }
+  std::vector<int> roots(gpus.size());
+  *has_monitored_vf = interface_compute_sriov_roots(gpus.size(), num_monitored, opts.data(), roots.data());
+  return roots;
+}
+
+struct gpu_info sriov_device(const char *pdev, bool pf, unsigned vf_index = 0, const char *pf_pdev = "") {
+  struct gpu_info gpu {};
+  snprintf(gpu.pdev, sizeof(gpu.pdev), "%s", pdev);
+  gpu.sriov_pf = pf;
+  gpu.sriov_vf = vf_index > 0;
+  gpu.sriov_vf_index = vf_index;
+  snprintf(gpu.sriov_pf_pdev, sizeof(gpu.sriov_pf_pdev), "%s", pf_pdev);
+  return gpu;
+}
+
+} // namespace
+
+TEST(InterfaceSriov, MonitoredVfsPointToTheirPf) {
+  std::vector<struct gpu_info> gpus = {
+      sriov_device("0000:01:00.0", false),                    // regular GPU
+      sriov_device("0000:03:00.0", true),                     // PF
+      sriov_device("0000:03:00.1", false, 1, "0000:03:00.0"), // its VF1
+      sriov_device("0000:03:00.3", false, 3, "0000:03:00.0"), // its VF3
+  };
+  bool has_vf;
+  EXPECT_EQ(sriov_roots(gpus, 4, &has_vf), (std::vector<int>{0, 1, 1, 1}));
+  EXPECT_TRUE(has_vf);
+}
+
+TEST(InterfaceSriov, UnmonitoredPfsGetNegativeNumbersInPciOrder) {
+  std::vector<struct gpu_info> gpus = {
+      sriov_device("0000:01:00.0", false),                    // monitored regular GPU
+      sriov_device("0000:04:00.1", false, 1, "0000:04:00.0"), // monitored VF of the second PF
+      sriov_device("0000:03:00.2", false, 2, "0000:03:00.0"), // monitored VF of the first PF
+      sriov_device("0000:04:00.0", true),                     // second PF, not monitored
+      sriov_device("0000:03:00.0", true),                     // first PF, not monitored
+      sriov_device("0000:03:00.1", false, 1, "0000:03:00.0"), // VF of the first PF, not monitored
+      sriov_device("0000:05:00.0", false),                    // regular GPU, not monitored
+  };
+  bool has_vf;
+  EXPECT_EQ(sriov_roots(gpus, 3, &has_vf), (std::vector<int>{0, -2, -1, -2, -1, -1, SRIOV_ROOT_NONE}));
+  EXPECT_TRUE(has_vf);
+}
+
+TEST(InterfaceSriov, OnlyUnmonitoredVfs) {
+  std::vector<struct gpu_info> gpus = {
+      sriov_device("0000:03:00.0", true),                     // monitored PF
+      sriov_device("0000:03:00.1", false, 1, "0000:03:00.0"), // its VF, not monitored
+  };
+  bool has_vf;
+  EXPECT_EQ(sriov_roots(gpus, 1, &has_vf), (std::vector<int>{0, 0}));
+  EXPECT_FALSE(has_vf);
+}
+
+TEST(InterfaceSriov, VfWithoutItsPfInTheDeviceList) {
+  // e.g. the PF is bound to another driver: it is still numbered
+  std::vector<struct gpu_info> gpus = {
+      sriov_device("0000:03:00.1", false, 1, "0000:03:00.0"),
+      sriov_device("0000:03:00.2", false, 2, "0000:03:00.0"),
+  };
+  bool has_vf;
+  EXPECT_EQ(sriov_roots(gpus, 2, &has_vf), (std::vector<int>{-1, -1}));
+  EXPECT_TRUE(has_vf);
+}
 
 #ifdef THOROUGH_TESTING
 

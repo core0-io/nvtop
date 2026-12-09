@@ -19,15 +19,17 @@
  *
  */
 
-#include "nvtop/interface.h"
 #include "nvtop/common.h"
 #include "nvtop/extract_gpuinfo_common.h"
+#include "nvtop/interface.h"
 #include "nvtop/interface_common.h"
 #include "nvtop/interface_internal_common.h"
 #include "nvtop/interface_layout_selection.h"
 #include "nvtop/interface_options.h"
 #include "nvtop/interface_ring_buffer.h"
 #include "nvtop/interface_setup_win.h"
+#include "nvtop/meter.h"
+#include "nvtop/pcie_utilization.h"
 #include "nvtop/plot.h"
 #include "nvtop/time.h"
 
@@ -42,11 +44,147 @@
 #include <tgmath.h>
 #include <unistd.h>
 
+// A device box is at least wide enough for this many extra info fields per row (see device_length())
+#define EXTRA_INFO_PER_ROW 4
+
+// device_ecc is sized for "ECC 999/99": corrected is capped at 3 digits, uncorrected at 2.
+// device_clock holds "GPU 1410MHz" followed by the GPU temperature, right-aligned in the
+// last TEMP_FIELD_WIDTH columns; device_mem_clock gets the same room for the memory
+// temperature when a monitored device reports one.
+#define TEMP_FIELD_WIDTH 6 // " 100°C"
+#define MEM_CLOCK_FIELD_WIDTH 12
 static unsigned int sizeof_device_field[device_field_count] = {
-    [device_name] = 11,       [device_fan_speed] = 11,  [device_temperature] = 10,
-    [device_power] = 15,      [device_clock] = 11,      [device_pcie] = 46,
-    [device_shadercores] = 7, [device_l2features] = 11, [device_execengines] = 11,
+    [device_name] = 11,          [device_fan_speed] = 11,       [device_power] = 15,
+    [device_ecc] = 10,           [device_clock] = 11 + TEMP_FIELD_WIDTH, [device_mem_clock] = MEM_CLOCK_FIELD_WIDTH,
+    [device_pcie] = 46,          [device_nvlink_errors] = 33,   [device_extra_info] = 15,
 };
+
+// True if any monitored device has NVLink hardware support (even if 0 links active).
+// Controls whether to allocate the nvlink_info window for displaying "NVL3 0x" etc.
+static bool any_device_has_nvlink = false;
+// True if any monitored device has NVLink with active links (linkCount > 0).
+// Controls layout adjustments (shrinking fan field) and the nvlink_errors
+// window allocation.
+static bool any_device_has_nvlink_active = false;
+
+// When NVLink has ACTIVE links, shrink fan field from 11 to 8 to make room on line 2.
+// Only done when there are actual links to show throughput for — 0-link "NVL3 0x"
+// display does not require any padding reduction.
+static void nvtop_adjust_field_sizes_for_nvlink(void) {
+  if (any_device_has_nvlink_active) {
+    sizeof_device_field[device_fan_speed] = 8; // "FAN %3u%%" (was 11 with padding)
+  } else {
+    sizeof_device_field[device_fan_speed] = 11; // Restore default padding
+  }
+}
+
+bool nvtop_probe_nvlink_list(struct list_head *devices) {
+  // Skip re-probing if we already know at least one device has NVLink.
+  // NVLink support is a static hardware property that does not change at runtime.
+  if (any_device_has_nvlink)
+    return true;
+
+  bool has_nvlink = false;
+  bool has_nvlink_active = false;
+
+  struct gpu_info *gpu;
+  list_for_each_entry(gpu, devices, list) {
+    struct nvlink_info nvl = {0};
+    // nvtop_get_nvlink_info returns num_links (could be 0 for "supported but no bridge").
+    // Check nvl.supported separately to catch the 0-link case.
+    nvtop_get_nvlink_info(gpu, &nvl);
+    if (nvl.supported) {
+      has_nvlink = true;
+      if (nvl.num_links > 0)
+        has_nvlink_active = true;
+    }
+  }
+
+  any_device_has_nvlink = has_nvlink;
+  any_device_has_nvlink_active = has_nvlink_active;
+
+  return has_nvlink;
+}
+
+// True if any monitored device exposes memory ECC error counters (professional/
+// datacenter GPUs). Controls whether the ECC field reserves panel width at all.
+static bool any_device_has_ecc = false;
+
+bool nvtop_probe_ecc_list(struct list_head *devices) {
+  // Skip re-probing if we already know at least one device supports ECC.
+  // ECC support is a static hardware property that does not change at runtime.
+  if (any_device_has_ecc)
+    return true;
+
+  bool has_ecc = false;
+
+  struct gpu_info *gpu;
+  list_for_each_entry(gpu, devices, list) {
+    if (nvtop_get_ecc_support(gpu)) {
+      has_ecc = true;
+      break;
+    }
+  }
+
+  any_device_has_ecc = has_ecc;
+  return has_ecc;
+}
+
+// True if any monitored device reports a device memory temperature. The memory clock
+// field is then widened to show it after the clock, as in "MEM 1215MHz  38°C".
+static bool any_device_has_mem_temp = false;
+
+bool nvtop_probe_mem_temp_list(struct list_head *devices) {
+  // Memory temperature support is a static hardware property: skip re-probing once found.
+  if (any_device_has_mem_temp)
+    return true;
+
+  struct gpu_info *gpu;
+  list_for_each_entry(gpu, devices, list) {
+    if (gpu->static_info.mem_temp_sensor) {
+      any_device_has_mem_temp = true;
+      break;
+    }
+  }
+  sizeof_device_field[device_mem_clock] = MEM_CLOCK_FIELD_WIDTH + (any_device_has_mem_temp ? TEMP_FIELD_WIDTH : 0);
+  return any_device_has_mem_temp;
+}
+
+// Hostname shown at the right end of the shortcut bar, '@' prefixed. Resolved once, on first draw.
+// NVTOP_HOSTNAME overrides it; setting it empty hides the hostname altogether.
+static char nvtop_hostname[257];
+static bool nvtop_hostname_resolved = false;
+
+void draw_shortcut_bar_hostname(WINDOW *win) {
+  if (!nvtop_hostname_resolved) {
+    const char *hostname_override = getenv("NVTOP_HOSTNAME");
+    nvtop_hostname[0] = '@';
+    if (hostname_override)
+      snprintf(nvtop_hostname + 1, sizeof(nvtop_hostname) - 1, "%s", hostname_override);
+    else if (gethostname(nvtop_hostname + 1, sizeof(nvtop_hostname) - 1) != 0)
+      nvtop_hostname[1] = '\0';
+    // gethostname is allowed to truncate without terminating the string
+    nvtop_hostname[sizeof(nvtop_hostname) - 1] = '\0';
+    nvtop_hostname_resolved = true;
+  }
+  if (nvtop_hostname[1] == '\0')
+    return;
+  int rows, cols;
+  getmaxyx(win, rows, cols);
+  (void)rows;
+  int cur_row, cur_col;
+  getyx(win, cur_row, cur_col);
+  (void)cur_row;
+  // One blank column before the right border, which also keeps the write off the bottom-right
+  // cell, where ncurses has to resort to an insert-character to avoid wrapping.
+  int start_col = cols - (int)strlen(nvtop_hostname) - 1;
+  // Keep two blank columns after the shortcuts, and drop the hostname rather than overwrite them
+  if (start_col - 2 < cur_col)
+    return;
+  wattr_set(win, A_NORMAL, magenta_color, NULL);
+  mvwprintw(win, 0, start_col, "%s", nvtop_hostname);
+  wstandend(win);
+}
 
 static unsigned int sizeof_process_field[process_field_count] = {
     [process_pid] = 7,       [process_user] = 4,          [process_gpu_id] = 3,   [process_type] = 8,
@@ -55,10 +193,35 @@ static unsigned int sizeof_process_field[process_field_count] = {
     [process_cpu_usage] = 6, [process_cpu_mem_usage] = 9, [process_command] = 0,
 };
 
+// When a monitored device is an SR-IOV VF, the DEV column also shows the SR-IOV
+// root device of each process ("DEV  PF"). Set by initialize_curses().
+static bool process_pf_column_shown = false;
+
+// NVLink window geometry on device line 2. The window is appended after power
+// (and ECC, when present); its width is derived from the PCIe field width.
+// Shared by alloc_device_window() and device_length() so the allocated window
+// and the reserved panel width can never drift apart.
+static unsigned int nvlink_line2_start(unsigned int spacer) {
+  unsigned int start = spacer * 5 + sizeof_device_field[device_clock] + sizeof_device_field[device_mem_clock] +
+                       sizeof_device_field[device_fan_speed] + sizeof_device_field[device_power];
+  if (any_device_has_ecc)
+    start += sizeof_device_field[device_ecc];
+  return start;
+}
+
+static unsigned int nvlink_line2_width(unsigned int spacer) {
+  return sizeof_device_field[device_pcie] - sizeof_device_field[device_power] - spacer * 3;
+}
+
 static void alloc_device_window(unsigned int start_row, unsigned int start_col, unsigned int totalcol,
+                                const nvtop_interface_option *options, unsigned int extra_info_rows,
                                 struct device_window *dwin) {
 
   const unsigned int spacer = 1;
+
+  // Not every info slot gets a window, so the unused ones have to read as
+  // absent rather than as leftovers of the previous layout
+  memset(dwin->extra_info, 0, sizeof(dwin->extra_info));
 
   // Line 1 = Name | PCIe info
 
@@ -70,30 +233,48 @@ static void alloc_device_window(unsigned int start_row, unsigned int start_col, 
   if (dwin->pcie_info == NULL)
     goto alloc_error;
 
-  // Line 2 = GPU clk | MEM clk | Temp | Fan | Power
+  // Line 2 = GPU clk + temp | MEM clk + temp | Fan | Power | ECC | NVLink
   dwin->gpu_clock_info = newwin(1, sizeof_device_field[device_clock], start_row + 1, start_col);
   if (dwin->gpu_clock_info == NULL)
     goto alloc_error;
-  dwin->mem_clock_info = newwin(1, sizeof_device_field[device_clock], start_row + 1,
+  dwin->mem_clock_info = newwin(1, sizeof_device_field[device_mem_clock], start_row + 1,
                                 start_col + spacer + sizeof_device_field[device_clock]);
   if (dwin->mem_clock_info == NULL)
     goto alloc_error;
-  dwin->temperature = newwin(1, sizeof_device_field[device_temperature], start_row + 1,
-                             start_col + spacer * 2 + sizeof_device_field[device_clock] * 2);
-  if (dwin->temperature == NULL)
-    goto alloc_error;
-  dwin->fan_speed =
-      newwin(1, sizeof_device_field[device_fan_speed], start_row + 1,
-             start_col + spacer * 3 + sizeof_device_field[device_clock] * 2 + sizeof_device_field[device_temperature]);
+  dwin->fan_speed = newwin(1, sizeof_device_field[device_fan_speed], start_row + 1,
+                           start_col + spacer * 2 + sizeof_device_field[device_clock] +
+                               sizeof_device_field[device_mem_clock]);
   if (dwin->fan_speed == NULL)
     goto alloc_error;
-  dwin->power_info = newwin(1, sizeof_device_field[device_power], start_row + 1,
-                            start_col + spacer * 4 + sizeof_device_field[device_clock] * 2 +
-                                sizeof_device_field[device_temperature] + sizeof_device_field[device_fan_speed]);
+  dwin->power_info =
+      newwin(1, sizeof_device_field[device_power], start_row + 1,
+             start_col + spacer * 3 + sizeof_device_field[device_clock] + sizeof_device_field[device_mem_clock] +
+                 sizeof_device_field[device_fan_speed]);
   if (dwin->power_info == NULL)
     goto alloc_error;
+  // ECC errors appended to power_info on the same row (start_row + 1), only when
+  // at least one monitored GPU exposes ECC counters.
+  if (any_device_has_ecc) {
+    dwin->ecc_info = newwin(1, sizeof_device_field[device_ecc], start_row + 1,
+                            start_col + spacer * 4 + sizeof_device_field[device_clock] +
+                                sizeof_device_field[device_mem_clock] + sizeof_device_field[device_fan_speed] +
+                                sizeof_device_field[device_power]);
+    if (dwin->ecc_info == NULL)
+      goto alloc_error;
+  } else {
+    dwin->ecc_info = NULL;
+  }
 
-  // Line 3 = GPU used | MEM used | Encoder | Decoder
+  // NVLink appended after power (and ECC when present) on the same row (start_row + 1)
+  if (any_device_has_nvlink) {
+    dwin->nvlink_info = newwin(1, nvlink_line2_width(spacer), start_row + 1, start_col + nvlink_line2_start(spacer));
+    if (dwin->nvlink_info == NULL)
+      goto alloc_error;
+  } else {
+    dwin->nvlink_info = NULL;
+  }
+
+  // Line 3 = GPU used | MEM used | Auxiliary utilization bars
 
   int remaining_cols = totalcol - 3 * spacer;
   int size_gpu, size_mem, size_encode, size_decode;
@@ -162,19 +343,31 @@ static void alloc_device_window(unsigned int start_row, unsigned int start_col, 
   dwin->enc_was_visible = false;
   dwin->dec_was_visible = false;
 
-  // Line 4 = Number of shading cores | L2 Features
-  dwin->shader_cores = newwin(1, sizeof_device_field[device_shadercores], start_row + 3, start_col);
-  if (dwin->shader_cores == NULL)
-    goto alloc_error;
-  dwin->l2_cache_size = newwin(1, sizeof_device_field[device_l2features], start_row + 3,
-                               start_col + spacer + sizeof_device_field[device_shadercores]);
-  if (dwin->l2_cache_size == NULL)
-    goto alloc_error;
-  dwin->exec_engines =
-      newwin(1, sizeof_device_field[device_execengines], start_row + 3,
-             start_col + spacer * 2 + sizeof_device_field[device_shadercores] + sizeof_device_field[device_l2features]);
-  if (dwin->exec_engines == NULL)
-    goto alloc_error;
+  // Extra GPU info bar. The reserved rows start right after the utilization
+  // bar. When present, the NVLink error counters take the first one and the
+  // generic grid of clock domains and static specs fills the rows below. Only
+  // the cells the reserved rows have room for get a window; the rest stay NULL.
+  const bool nvlink_errors_row = options->has_gpu_info_bar && any_device_has_nvlink_active;
+  const unsigned int info_bar_row = start_row + 3;
+  if (nvlink_errors_row) {
+    dwin->nvlink_errors = newwin(1, sizeof_device_field[device_nvlink_errors], info_bar_row, start_col);
+    if (dwin->nvlink_errors == NULL)
+      goto alloc_error;
+  } else {
+    dwin->nvlink_errors = NULL;
+  }
+
+  const unsigned int nvlink_row_count = nvlink_errors_row ? 1u : 0u;
+  const unsigned int grid_rows = extra_info_rows > nvlink_row_count ? extra_info_rows - nvlink_row_count : 0u;
+  const unsigned int grid_start = info_bar_row + nvlink_row_count;
+  const unsigned int extra_info_shown = min(grid_rows * EXTRA_INFO_PER_ROW, (unsigned int)MAX_EXTRA_INFO_ITEMS);
+  for (unsigned int i = 0; i < extra_info_shown; ++i) {
+    dwin->extra_info[i] =
+        newwin(1, sizeof_device_field[device_extra_info], grid_start + i / EXTRA_INFO_PER_ROW,
+               start_col + (i % EXTRA_INFO_PER_ROW) * (sizeof_device_field[device_extra_info] + spacer));
+    if (dwin->extra_info[i] == NULL)
+      goto alloc_error;
+  }
 
   return;
 alloc_error:
@@ -184,22 +377,34 @@ alloc_error:
 }
 
 static void free_device_windows(struct device_window *dwin) {
-  delwin(dwin->name_win);
-  delwin(dwin->gpu_util_enc_dec);
-  delwin(dwin->mem_util_enc_dec);
-  delwin(dwin->gpu_util_no_enc_or_dec);
-  delwin(dwin->mem_util_no_enc_or_dec);
-  delwin(dwin->gpu_util_no_enc_and_dec);
-  delwin(dwin->mem_util_no_enc_and_dec);
-  delwin(dwin->encode_util);
-  delwin(dwin->decode_util);
-  delwin(dwin->encdec_util);
-  delwin(dwin->gpu_clock_info);
-  delwin(dwin->mem_clock_info);
-  delwin(dwin->power_info);
-  delwin(dwin->temperature);
-  delwin(dwin->fan_speed);
-  delwin(dwin->pcie_info);
+  WINDOW **windows[] = {&dwin->name_win,
+                        &dwin->gpu_util_enc_dec,
+                        &dwin->mem_util_enc_dec,
+                        &dwin->gpu_util_no_enc_or_dec,
+                        &dwin->mem_util_no_enc_or_dec,
+                        &dwin->gpu_util_no_enc_and_dec,
+                        &dwin->mem_util_no_enc_and_dec,
+                        &dwin->encode_util,
+                        &dwin->decode_util,
+                        &dwin->encdec_util,
+                        &dwin->gpu_clock_info,
+                        &dwin->mem_clock_info,
+                        &dwin->power_info,
+                        &dwin->ecc_info,
+                        &dwin->fan_speed,
+                        &dwin->pcie_info,
+                        &dwin->nvlink_info,
+                        &dwin->nvlink_errors};
+  for (unsigned i = 0; i < ARRAY_SIZE(windows); ++i) {
+    if (*windows[i])
+      delwin(*windows[i]);
+    *windows[i] = NULL;
+  }
+  for (unsigned i = 0; i < MAX_EXTRA_INFO_ITEMS; ++i) {
+    if (dwin->extra_info[i])
+      delwin(dwin->extra_info[i]);
+    dwin->extra_info[i] = NULL;
+  }
 }
 
 static void alloc_process_with_option(struct nvtop_interface *interface, unsigned posX, unsigned posY, unsigned sizeX,
@@ -219,102 +424,92 @@ static void alloc_process_with_option(struct nvtop_interface *interface, unsigne
 
   interface->process.option_window.option_win = newwin(sizeY, option_window_size, posY, posX);
 
-  interface->process.option_window.state = nvtop_option_state_hidden;
+  // Keep editing the existing filter query when a resize rebuilds the windows.
+  if (interface->process.option_window.state != nvtop_option_state_filter)
+    interface->process.option_window.state = nvtop_option_state_hidden;
   interface->process.option_window.previous_state = nvtop_option_state_sort_by;
   interface->process.option_window.offset = 0;
   interface->process.option_window.selected_row = 0;
+  interface->process.option_window.last_key_was_number = false;
+  interface->process.option_window.input_number = 0;
+}
+
+// Keep titles inside the top border, including when a device name is wider
+// than its chart. A one-row subwindow clips text by terminal cells.
+static void draw_plot_device_title(struct plot_window *plot, unsigned box_x, unsigned cols,
+                                   const nvtop_interface_option *options) {
+  unsigned title_cols = cols > 4 ? cols - 4 : 0;
+  if (!title_cols)
+    return;
+  // The spare cell distinguishes an exact fit from a truncated title.
+  WINDOW *title = derwin(plot->win, 1, title_cols + 1, 0, box_x + 3);
+  if (!title)
+    return;
+  int result = OK;
+  for (unsigned i = 0; i < plot->num_devices_to_plot && result != ERR; ++i) {
+    unsigned id = plot->devices_ids[i];
+    const struct gpu_info *device = options->gpu_specific_opts[id].linkedGpu;
+    result = wprintw(title, "%s%u", i ? ", " : "", id);
+    if (result != ERR && device && GPUINFO_STATIC_FIELD_VALID(&device->static_info, device_name))
+      result = wprintw(title, ": %s", device->static_info.device_name);
+  }
+  unsigned used_cols = (unsigned)getcurx(title);
+  bool truncated = result == ERR || used_cols > title_cols;
+  delwin(title);
+  if (truncated) {
+    used_cols = title_cols;
+    unsigned dots = min(3u, used_cols);
+    mvwhline(plot->win, 0, box_x + 3 + used_cols - dots, '.', dots);
+  }
+  mvwaddch(plot->win, 0, box_x + 2, ' ');
+  mvwaddch(plot->win, 0, box_x + 3 + used_cols, ' ');
 }
 
 static void initialize_gpu_mem_plot(struct plot_window *plot, struct window_position *position,
                                     nvtop_interface_option *options) {
-  unsigned rows = position->sizeY;
-  unsigned cols = position->sizeX;
-  cols -= 5;
-  rows -= 2;
-  plot->plot_window = newwin(rows, cols, position->posY + 1, position->posX + 4);
-  draw_rectangle(plot->win, 3, 0, cols + 2, rows + 2);
-  mvwprintw(plot->win, 1 + rows * 3 / 4, 0, " 25");
-  mvwprintw(plot->win, 1 + rows / 4, 0, " 75");
-  mvwprintw(plot->win, 1 + rows / 2, 0, " 50");
-  mvwprintw(plot->win, 1, 0, "100");
-  mvwprintw(plot->win, rows, 0, "  0");
-  plot->data = calloc(cols, sizeof(*plot->data));
-  plot->num_data = cols;
-
+  unsigned box_x = 3;
+  unsigned top = 1;
+  unsigned rows = position->sizeY - 1 - top;
+  unsigned cols = position->sizeX - box_x - 2;
+  plot->plot_window = newwin(rows, cols, position->posY + top, position->posX + box_x + 1);
+  draw_rectangle(plot->win, box_x, 0, cols + 2, rows + 2);
+  if (options->hide_device_headers)
+    draw_plot_device_title(plot, box_x, cols, options);
+  mvwprintw(plot->win, top + rows * 3 / 4, 0, " 25");
+  mvwprintw(plot->win, top + rows / 4, 0, " 75");
+  mvwprintw(plot->win, top + rows / 2, 0, " 50");
+  mvwprintw(plot->win, top, 0, "100");
+  mvwprintw(plot->win, top + rows - 1, 0, "  0");
   unsigned column_divisor = 0;
   for (unsigned i = 0; i < plot->num_devices_to_plot; ++i) {
     unsigned dev_id = plot->devices_ids[i];
-    plot_info_to_draw to_draw = options->gpu_specific_opts[dev_id].to_draw;
-    column_divisor += plot_count_draw_info(to_draw);
+    column_divisor += plot_count_draw_info(options->gpu_specific_opts[dev_id].to_draw);
   }
+  // The layout never creates a plot without metrics.
   assert(column_divisor > 0);
-  char elapsedSeconds[5];
-  char *err = "err";
-  char *zeroSec = "0s";
-  if (options->plot_left_to_right) {
-    char *toPrint = zeroSec;
-    mvwprintw(plot->win, position->sizeY - 1, 4, "%s", toPrint);
 
-    int retval = snprintf(elapsedSeconds, 5, "%ds", options->update_interval * cols / 4 / column_divisor / 1000);
-    if (retval > 4)
-      toPrint = err;
-    else
-      toPrint = elapsedSeconds;
-    mvwprintw(plot->win, position->sizeY - 1, 4 + cols / 4 - strlen(toPrint) / 2, "%s", toPrint);
-
-    retval = snprintf(elapsedSeconds, 5, "%ds", options->update_interval * cols / 2 / column_divisor / 1000);
-    if (retval > 4)
-      toPrint = err;
-    else
-      toPrint = elapsedSeconds;
-    mvwprintw(plot->win, position->sizeY - 1, 4 + cols / 2 - strlen(toPrint) / 2, "%s", toPrint);
-
-    retval = snprintf(elapsedSeconds, 5, "%ds", options->update_interval * cols * 3 / 4 / column_divisor / 1000);
-    if (retval > 4)
-      toPrint = err;
-    else
-      toPrint = elapsedSeconds;
-    mvwprintw(plot->win, position->sizeY - 1, 4 + cols * 3 / 4 - strlen(toPrint) / 2, "%s", toPrint);
-
-    retval = snprintf(elapsedSeconds, 5, "%ds", options->update_interval * cols / column_divisor / 1000);
-    if (retval > 4)
-      toPrint = err;
-    else
-      toPrint = elapsedSeconds;
-    mvwprintw(plot->win, position->sizeY - 1, 4 + cols - strlen(toPrint), "%s", toPrint);
-  } else {
-    char *toPrint;
-    int retval = snprintf(elapsedSeconds, 5, "%ds", options->update_interval * cols / column_divisor / 1000);
-    if (retval > 4)
-      toPrint = err;
-    else
-      toPrint = elapsedSeconds;
-    mvwprintw(plot->win, position->sizeY - 1, 4, "%s", toPrint);
-
-    retval = snprintf(elapsedSeconds, 5, "%ds", options->update_interval * cols * 3 / 4 / column_divisor / 1000);
-    if (retval > 4)
-      toPrint = err;
-    else
-      toPrint = elapsedSeconds;
-    mvwprintw(plot->win, position->sizeY - 1, 4 + cols / 4 - strlen(toPrint) / 2, "%s", toPrint);
-
-    retval = snprintf(elapsedSeconds, 5, "%ds", options->update_interval * cols / 2 / column_divisor / 1000);
-    if (retval > 4)
-      toPrint = err;
-    else
-      toPrint = elapsedSeconds;
-    mvwprintw(plot->win, position->sizeY - 1, 4 + cols / 2 - strlen(toPrint) / 2, "%s", toPrint);
-
-    retval = snprintf(elapsedSeconds, 5, "%ds", options->update_interval * cols / 4 / column_divisor / 1000);
-    if (retval > 4)
-      toPrint = err;
-    else
-      toPrint = elapsedSeconds;
-    mvwprintw(plot->win, position->sizeY - 1, 4 + cols * 3 / 4 - strlen(toPrint) / 2, "%s", toPrint);
-
-    toPrint = zeroSec;
-    mvwprintw(plot->win, position->sizeY - 1, 4 + cols - strlen(toPrint), "%s", toPrint);
+  // Both renderers advance one column per metric per update, so the plot
+  // width is shared between the metrics displayed in this plot. The oldest
+  // group may be clipped, so the time axis only counts the groups that fit
+  // entirely.
+  unsigned long long axis_samples = cols / column_divisor;
+  // Sized for the most samples per line any number of lines takes, for the
+  // most lines: the renderers draw the newest samples they need.
+  size_t max_samples = 0;
+  for (unsigned lines = 1; lines <= MAX_LINES_PER_PLOT; ++lines)
+    if (nvtop_plot_braille_samples(cols, lines) > max_samples)
+      max_samples = nvtop_plot_braille_samples(cols, lines);
+  plot->num_data = max_samples * MAX_LINES_PER_PLOT;
+  plot->data = calloc(plot->num_data, sizeof(*plot->data));
+  bool braille_ok = nvtop_braille_plot_init(&plot->braille, rows, cols);
+  if (!plot->data || !braille_ok) {
+    endwin();
+    perror("Cannot allocate memory: ");
+    exit(EXIT_FAILURE);
   }
+
+  uint64_t axis_ms = (uint64_t)options->update_interval * axis_samples;
+  nvtop_plot_draw_time_axis(plot->win, box_x + 1, cols, axis_ms, options->plot_left_to_right);
   wnoutrefresh(plot->win);
 }
 
@@ -340,10 +535,27 @@ static void alloc_plot_window(unsigned devices_count, struct window_position *pl
 }
 
 static unsigned device_length(void) {
-  return max(sizeof_device_field[device_name] + sizeof_device_field[device_pcie] + 1,
+  const unsigned int spacer = 1;
 
-             2 * sizeof_device_field[device_clock] + sizeof_device_field[device_temperature] +
-                 sizeof_device_field[device_fan_speed] + sizeof_device_field[device_power] + 4);
+  unsigned line1 = sizeof_device_field[device_name] + sizeof_device_field[device_pcie] + 1;
+
+  // Line 2 base: clock, mem_clock, fan, power + spacers (3 spacers + 1 = 4)
+  // ECC is only counted when a monitored GPU actually supports it, so consumer
+  // systems keep the original narrower panel width.
+  unsigned line2 = sizeof_device_field[device_clock] + sizeof_device_field[device_mem_clock] +
+                   sizeof_device_field[device_fan_speed] + sizeof_device_field[device_power] + 4;
+  if (any_device_has_ecc)
+    line2 += sizeof_device_field[device_ecc] + 1;
+
+  // The NVLink window is appended to line 2 and must be part of the panel width,
+  // otherwise it overlaps the next device header when several devices share a row.
+  if (any_device_has_nvlink)
+    line2 = max(line2, nvlink_line2_start(spacer) + nvlink_line2_width(spacer) + 1);
+
+  // The extra info grid (-i / -X) is drawn below line 2 and must fit the panel too
+  unsigned extra_info = EXTRA_INFO_PER_ROW * sizeof_device_field[device_extra_info] + (EXTRA_INFO_PER_ROW - 1) * spacer;
+
+  return max(max(line1, line2), extra_info);
 }
 
 static pid_t nvtop_pid;
@@ -360,17 +572,40 @@ static void initialize_all_windows(struct nvtop_interface *dwin) {
   struct window_position plot_positions[MAX_CHARTS];
   struct window_position setup_position;
 
-  compute_sizes_from_layout(devices_count, dwin->options.has_gpu_info_bar ? 4 : 3, device_length(), rows - 1, cols,
-                            dwin->options.gpu_specific_opts, dwin->options.process_fields_displayed, device_positions,
-                            &dwin->num_plots, plot_positions, map_device_to_plot, &process_position, &setup_position,
-                            dwin->options.hide_processes_list);
+  // NVLink layout adjustments must happen before panel dimensions are computed.
+  // any_device_has_nvlink_active is set by the probe that runs before this function.
+  nvtop_adjust_field_sizes_for_nvlink();
+
+  dwin->applied_options = dwin->options;
+  memcpy(dwin->applied_gpu_opts, dwin->options.gpu_specific_opts,
+         dwin->total_dev_count * sizeof(*dwin->applied_gpu_opts));
+  dwin->applied_options.gpu_specific_opts = dwin->applied_gpu_opts;
+
+  unsigned int device_rows = dwin->options.hide_device_headers ? 0 : 3 + dwin->extra_info_rows;
+  nvtop_interface_gpu_opts layout_gpu_opts[devices_count];
+  memcpy(layout_gpu_opts, dwin->options.gpu_specific_opts, sizeof(layout_gpu_opts));
+  if (dwin->options.hide_plots)
+    for (unsigned i = 0; i < devices_count; ++i)
+      layout_gpu_opts[i].to_draw = 0;
+  process_field_displayed process_fields =
+      dwin->options.hide_processes_list ? 0 : dwin->options.process_fields_displayed;
+  if (dwin->options.group_headers_with_plots)
+    compute_sizes_from_layout_grouped(devices_count, device_rows, device_length(), rows - 1, cols, layout_gpu_opts,
+                                      process_fields, device_positions, &dwin->num_plots, plot_positions,
+                                      map_device_to_plot, &process_position, &setup_position,
+                                      dwin->options.hide_processes_list);
+  else
+    compute_sizes_from_layout(devices_count, device_rows, device_length(), rows - 1, cols, layout_gpu_opts,
+                              process_fields, device_positions, &dwin->num_plots, plot_positions, map_device_to_plot,
+                              &process_position, &setup_position, dwin->options.hide_processes_list);
 
   alloc_plot_window(devices_count, plot_positions, map_device_to_plot, dwin);
 
-  for (unsigned int i = 0; i < devices_count; ++i) {
-    alloc_device_window(device_positions[i].posY, device_positions[i].posX, device_positions[i].sizeX,
-                        &dwin->devices_win[i]);
-  }
+  if (!dwin->options.hide_device_headers)
+    for (unsigned int i = 0; i < devices_count; ++i) {
+      alloc_device_window(device_positions[i].posY, device_positions[i].posX, device_positions[i].sizeX, &dwin->options,
+                          dwin->extra_info_rows, &dwin->devices_win[i]);
+    }
 
   alloc_process_with_option(dwin, process_position.posX, process_position.posY, process_position.sizeX,
                             process_position.sizeY);
@@ -393,13 +628,18 @@ static void delete_all_windows(struct nvtop_interface *dwin) {
   delwin(dwin->process.option_window.option_win);
   for (size_t i = 0; i < dwin->num_plots; ++i) {
     delwin(dwin->plots[i].win);
+    delwin(dwin->plots[i].plot_window);
     free(dwin->plots[i].data);
+    nvtop_braille_plot_free(&dwin->plots[i].braille);
   }
   free_setup_window(&dwin->setup_win);
   free(dwin->plots);
 }
 
-static void initialize_colors(void) {
+static const NCURSES_COLOR_T plot_terminal_colors[] = {COLOR_RED,  COLOR_CYAN,    COLOR_GREEN, COLOR_YELLOW,
+                                                       COLOR_BLUE, COLOR_MAGENTA, COLOR_WHITE};
+
+static void initialize_colors(const unsigned char plot_color_idx[MAX_LINES_PER_PLOT]) {
   start_color();
   short background_color;
 #ifdef NCURSES_VERSION
@@ -416,6 +656,40 @@ static void initialize_colors(void) {
   init_pair(yellow_color, COLOR_YELLOW, background_color);
   init_pair(blue_color, COLOR_BLUE, background_color);
   init_pair(magenta_color, COLOR_MAGENTA, background_color);
+  nvtop_meter_init_colors();
+  static const short gpu_plot_pairs[MAX_LINES_PER_PLOT] = {
+      gpu_util_plot_color, gpu_mem_plot_color, gpu_plot_color_3, gpu_plot_color_4};
+  for (unsigned s = 0; s < MAX_LINES_PER_PLOT; ++s)
+    init_pair(gpu_plot_pairs[s], plot_terminal_colors[plot_color_idx[s]], background_color);
+}
+
+// Fills interface->sriov_root when there is an SR-IOV VF among the devices
+static void compute_sriov_roots(struct nvtop_interface *interface) {
+  unsigned total = interface->total_dev_count;
+  const nvtop_interface_gpu_opts *opts = interface->options.gpu_specific_opts;
+  bool has_vf = false;
+  for (unsigned i = 0; i < total && !has_vf; ++i)
+    has_vf = opts[i].linkedGpu->sriov_vf;
+  if (!has_vf)
+    return;
+  interface->sriov_root = malloc(total * sizeof(*interface->sriov_root));
+  if (!interface->sriov_root) {
+    perror("Cannot allocate memory: ");
+    exit(EXIT_FAILURE);
+  }
+  interface->has_monitored_sriov_vf =
+      interface_compute_sriov_roots(total, interface->monitored_dev_count, opts, interface->sriov_root);
+}
+
+// Short SR-IOV note printed after the name in a device header, e.g. " VF3 of 0"
+static int sriov_header_suffix(const struct nvtop_interface *interface, unsigned dev_id, char *buf, size_t len) {
+  const struct gpu_info *gpu = interface->options.gpu_specific_opts[dev_id].linkedGpu;
+  buf[0] = '\0';
+  if (gpu->sriov_vf)
+    return snprintf(buf, len, " VF%u of %d", gpu->sriov_vf_index, interface_sriov_root(interface, dev_id));
+  if (gpu->sriov_pf)
+    return snprintf(buf, len, " PF");
+  return 0;
 }
 
 struct nvtop_interface *initialize_curses(unsigned total_devices, unsigned devices_count, unsigned largest_device_name,
@@ -423,13 +697,26 @@ struct nvtop_interface *initialize_curses(unsigned total_devices, unsigned devic
   struct nvtop_interface *interface = calloc(1, sizeof(*interface));
   interface->options = options;
   interface->devices_win = calloc(devices_count, sizeof(*interface->devices_win));
+  interface->applied_gpu_opts = calloc(total_devices, sizeof(*interface->applied_gpu_opts));
   interface->total_dev_count = total_devices;
   interface->monitored_dev_count = devices_count;
-  sizeof_device_field[device_name] = largest_device_name + 11;
+  compute_sriov_roots(interface);
+  // The SR-IOV note follows the name; only widen the field when a device has one
+  unsigned largest_sriov_suffix = 0;
+  for (unsigned i = 0; i < devices_count; ++i) {
+    char suffix[32];
+    unsigned suffix_len = (unsigned)sriov_header_suffix(interface, i, suffix, sizeof(suffix));
+    largest_sriov_suffix = suffix_len > largest_sriov_suffix ? suffix_len : largest_sriov_suffix;
+  }
+  sizeof_device_field[device_name] = largest_device_name + 11 + largest_sriov_suffix;
+  // The PF column is printed alongside DEV: "DEV  PF"
+  process_pf_column_shown = interface->has_monitored_sriov_vf;
+  sizeof_process_field[process_gpu_id] = process_pf_column_shown ? 7 : 3;
   initscr();
   refresh();
   if (interface->options.use_color && has_colors() == TRUE) {
-    initialize_colors();
+    initialize_colors(options.gpu_plot_color_idx);
+    interface->colors_initialized = true;
   }
   cbreak();
   noecho();
@@ -455,76 +742,103 @@ struct nvtop_interface *initialize_curses(unsigned total_devices, unsigned devic
   return interface;
 }
 
+void apply_plot_colors(const unsigned char plot_color_idx[MAX_LINES_PER_PLOT]) {
+  initialize_colors(plot_color_idx);
+}
+
 void clean_ncurses(struct nvtop_interface *interface) {
   endwin();
   delete_all_windows(interface);
   free(interface->options.gpu_specific_opts);
   free(interface->options.config_file_location);
   free(interface->devices_win);
+  free(interface->applied_gpu_opts);
+  free(interface->sriov_root);
   interface_free_ring_buffer(&interface->saved_data_ring);
   free(interface);
 }
 
-static void draw_percentage_meter(WINDOW *win, const char *prelude, unsigned int new_percentage,
-                                  const char inside_braces_right[1024]) {
-  int rows, cols;
-  getmaxyx(win, rows, cols);
-  (void)rows;
-  size_t size_prelude = strlen(prelude);
-  wcolor_set(win, cyan_color, NULL);
-  mvwprintw(win, 0, 0, "%s", prelude);
-  wstandend(win);
-  waddch(win, '[');
-  int curx, cury;
-  curx = getcurx(win);
-  cury = getcury(win);
-  int between_sbraces = cols - size_prelude - 2;
-  float usage = round((float)between_sbraces * new_percentage / 100.f);
-  int represent_usage = (int)usage;
-  whline(win, '|', (int)represent_usage);
-  mvwhline(win, cury, curx + represent_usage, ' ', between_sbraces - represent_usage);
-  mvwaddch(win, cury, curx + between_sbraces, ']');
-  unsigned int right_side_braces_space_required = strlen(inside_braces_right);
-  wmove(win, cury, curx + between_sbraces - right_side_braces_space_required);
-  wprintw(win, "%s", inside_braces_right);
-  mvwchgat(win, cury, curx, represent_usage, 0, green_color, NULL);
-  wnoutrefresh(win);
-}
-
 static const char *memory_prefix[] = {" B", "Ki", "Mi", "Gi", "Ti", "Pi"};
 
-static void draw_temp_color(WINDOW *win, unsigned int temp, unsigned int temp_slowdown, bool celsius) {
-  unsigned int temp_convert;
-  if (celsius)
-    temp_convert = temp;
-  else
-    temp_convert = (unsigned)(32 + nearbyint(temp * 1.8));
-  wcolor_set(win, cyan_color, NULL);
-  mvwprintw(win, 0, 0, "TEMP");
-
-  if (temp >= temp_slowdown - 5) {
-    if (temp >= temp_slowdown)
-      wcolor_set(win, red_color, NULL);
-    else
-      wcolor_set(win, yellow_color, NULL);
-  } else {
-    wcolor_set(win, green_color, NULL);
+static void format_bytes(char *buffer, size_t size, uint64_t bytes) {
+  double value = bytes;
+  size_t unit = 0;
+  while (unit < sizeof(memory_prefix) / sizeof(*memory_prefix) - 1 && value >= 1000.) {
+    value /= 1024.;
+    ++unit;
   }
-  wprintw(win, " %3u", temp_convert);
-  wstandend(win);
+  const char *suffix = unit ? "B" : "";
 
-  waddch(win, ACS_DEGREE);
-  if (celsius)
-    waddch(win, 'C');
+  if (unit == 0 || value >= 100.)
+    snprintf(buffer, size, "%.0f%s%s", value, memory_prefix[unit], suffix);
+  else if (value >= 10.)
+    snprintf(buffer, size, "%.1f%s%s", value, memory_prefix[unit], suffix);
   else
-    waddch(win, 'F');
-  wnoutrefresh(win);
+    snprintf(buffer, size, "%.2f%s%s", value, memory_prefix[unit], suffix);
 }
 
-static void print_pcie_at_scale(WINDOW *win, unsigned int value) {
+/*
+ * Temperatures are kept in degrees Celsius and only converted for display.
+ * (9 / 5 = 1.8, and adding 2 before dividing by 5 rounds to the nearest degree
+ * without going through floating point.)
+ */
+static unsigned int celsius_to_fahrenheit(unsigned int celsius) { return (celsius * 9 + 2) / 5 + 32; }
+
+// Prints the temperature right-aligned in the last TEMP_FIELD_WIDTH columns of win:
+// green, yellow within 5°C of the threshold and red past it. A threshold of 0
+// (unknown) always draws green.
+static void draw_temp(WINDOW *win, unsigned int temp, unsigned int threshold, bool celsius);
+
+// Picks the GPU temperature to show: the hotspot or the die/edge temperature as selected,
+// or whichever of the two the device reports when it lacks the other. Returns false when
+// it reports neither. *threshold is the slowdown temperature to compare *temp against,
+// 0 when unknown. A hotspot without a threshold of its own is offset by the edge-to-hotspot
+// gap, so its color still tracks the edge temperature against the edge slowdown threshold.
+static bool gpu_temperature_to_show(const struct gpu_info *device, bool prefer_hotspot, unsigned *temp,
+                                    unsigned *threshold) {
+  const struct gpuinfo_static_info *static_info = &device->static_info;
+  const struct gpuinfo_dynamic_info *dynamic_info = &device->dynamic_info;
+  bool has_edge = GPUINFO_DYNAMIC_FIELD_VALID(dynamic_info, gpu_temp);
+  bool has_hotspot = GPUINFO_DYNAMIC_FIELD_VALID(dynamic_info, gpu_hotspot_temp);
+  unsigned edge_threshold = GPUINFO_STATIC_FIELD_VALID(static_info, temperature_slowdown_threshold)
+                                ? static_info->temperature_slowdown_threshold
+                                : 0;
+
+  if (has_hotspot && (prefer_hotspot || !has_edge)) {
+    *temp = dynamic_info->gpu_hotspot_temp;
+    if (GPUINFO_STATIC_FIELD_VALID(static_info, temperature_hotspot_slowdown_threshold))
+      *threshold = static_info->temperature_hotspot_slowdown_threshold;
+    else if (has_edge && edge_threshold && *temp >= dynamic_info->gpu_temp)
+      *threshold = edge_threshold + (*temp - dynamic_info->gpu_temp);
+    else
+      *threshold = 0;
+    return true;
+  }
+  if (has_edge) {
+    *temp = dynamic_info->gpu_temp;
+    *threshold = edge_threshold;
+    return true;
+  }
+  return false;
+}
+
+static void draw_temp(WINDOW *win, unsigned int temp, unsigned int threshold, bool celsius) {
+  if (threshold && temp >= threshold)
+    wcolor_set(win, red_color, NULL);
+  else if (threshold && temp + 5 >= threshold)
+    wcolor_set(win, yellow_color, NULL);
+  else
+    wcolor_set(win, green_color, NULL);
+  mvwprintw(win, 0, getmaxx(win) - TEMP_FIELD_WIDTH, " %3u", celsius ? temp : celsius_to_fahrenheit(temp));
+  wstandend(win);
+  waddch(win, ACS_DEGREE);
+  waddch(win, celsius ? 'C' : 'F');
+}
+
+static void print_data_at_scale(WINDOW *win, unsigned long long value) {
   int prefix_off;
   double val_d = value;
-  for (prefix_off = 1; prefix_off < 5 && val_d >= 1000.; ++prefix_off) {
+  for (prefix_off = 1; prefix_off < 6 && val_d >= 1000.; ++prefix_off) {
     val_d = val_d / 1024.;
   }
   if (val_d >= 100.) {
@@ -537,6 +851,65 @@ static void print_pcie_at_scale(WINDOW *win, unsigned int value) {
     }
   }
   wprintw(win, " %sB/s", memory_prefix[prefix_off]);
+}
+
+// print_data_at_scale (renamed from print_pcie_at_scale): reused for NVLink throughput
+// (identical scale logic, bounds check extended to prefix_off < 6 for TiB/s).
+// Takes unsigned long long to avoid 32-bit truncation on high-throughput hardware.
+
+// A power in watts, from milliwatts: with a tenth below 10 W, where whole watts say little (e.g. an NPU drawing 1.4 W),
+// else in whole watts, truncated
+static void format_power(char *buff, size_t size, unsigned milliwatts) {
+  if (milliwatts < 10000)
+    snprintf(buff, size, "%u.%u", milliwatts / 1000, milliwatts % 1000 / 100);
+  else
+    snprintf(buff, size, "%u", milliwatts / 1000);
+}
+
+static void draw_memory_clock_info(WINDOW *window, const struct gpu_info *device, bool celsius) {
+  werase(window);
+  const char *label =
+      GPUINFO_STATIC_FIELD_VALID(&device->static_info, memory_type) ? device->static_info.memory_type : "MEM";
+  if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, mem_clock_speed))
+    mvwprintw(window, 0, 0, "%s %uMHz", label, device->dynamic_info.mem_clock_speed);
+  else if (device->runtime_state == gpu_runtime_state_running &&
+           GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, mem_clock_speed_max))
+    mvwprintw(window, 0, 0, "%s %uMHz", label, device->dynamic_info.mem_clock_speed_max);
+  else
+    mvwprintw(window, 0, 0, "%s N/A MHz", label);
+  mvwchgat(window, 0, 0, 3, 0, cyan_color, NULL);
+  // Only devices that report it show a memory temperature; the others keep the
+  // reserved columns blank so the fields line up across device panels.
+  if (getmaxx(window) >= MEM_CLOCK_FIELD_WIDTH + TEMP_FIELD_WIDTH &&
+      GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, mem_temp))
+    draw_temp(window, device->dynamic_info.mem_temp,
+              GPUINFO_STATIC_FIELD_VALID(&device->static_info, temperature_mem_max_threshold)
+                  ? device->static_info.temperature_mem_max_threshold
+                  : 0,
+              celsius);
+  wnoutrefresh(window);
+}
+
+static void draw_power_info(WINDOW *window, const struct gpu_info *device) {
+  werase(window);
+  char power[16], power_max[16];
+  format_power(power, sizeof(power), device->dynamic_info.power_draw);
+  format_power(power_max, sizeof(power_max), device->dynamic_info.power_draw_max);
+  if (device->runtime_state == gpu_runtime_state_suspended)
+    mvwprintw(window, 0, 0, "POW suspended");
+  else if (device->runtime_state == gpu_runtime_state_suspending)
+    mvwprintw(window, 0, 0, "POW suspending");
+  else if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, power_draw) &&
+           GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, power_draw_max))
+    mvwprintw(window, 0, 0, "POW %3s / %3s W", power, power_max);
+  else if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, power_draw))
+    mvwprintw(window, 0, 0, "POW %3s W", power);
+  else if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, power_draw_max))
+    mvwprintw(window, 0, 0, "POW N/A / %3s W", power_max);
+  else
+    mvwprintw(window, 0, 0, "POW N/A W");
+  mvwchgat(window, 0, 0, 3, 0, cyan_color, NULL);
+  wnoutrefresh(window);
 }
 
 static inline void werase_and_wnoutrefresh(WINDOW *w) {
@@ -621,44 +994,220 @@ static void encode_decode_show_select(struct device_window *dev, bool encode_val
   }
 }
 
+// A cell of the extra GPU info bar. Fields carry no assumption about what they
+// represent: a short name and an already-formatted value, with the unit folded
+// in when there is one (e.g. "1980MHz" or a plain "128"). A dedicated unit
+// field can be split out later if a consumer needs the number on its own.
+#define EXTRA_INFO_NAME_LEN 8
+#define EXTRA_INFO_VALUE_LEN 16
+
+struct extra_info_item {
+  char name[EXTRA_INFO_NAME_LEN];
+  char value[EXTRA_INFO_VALUE_LEN];
+};
+
+static void add_extra_info_item(struct extra_info_item *items, unsigned *count, unsigned max_items, const char *name,
+                                unsigned number, const char *unit) {
+  if (*count >= max_items)
+    return;
+  struct extra_info_item *item = &items[*count];
+  snprintf(item->name, sizeof(item->name), "%s", name);
+  snprintf(item->value, sizeof(item->value), "%u%s", number, unit);
+  (*count)++;
+}
+
+// Builds, in display order, the fields the extra GPU info bar shows for one
+// device: the dynamic primary clock domains when -i is on, then the static
+// specs and the secondary clock domains when -X is on. Fields the driver does
+// not report are simply not appended, so a device with nothing to show costs no
+// row at all.
+static unsigned collect_extra_info(const struct gpu_info *device, const nvtop_interface_option *options,
+                                   struct extra_info_item *items, unsigned max_items) {
+  unsigned count = 0;
+  const struct gpuinfo_dynamic_info *dynamic_info = &device->dynamic_info;
+  const struct gpuinfo_static_info *static_info = &device->static_info;
+
+  if (options->has_gpu_info_bar && IS_VALID(gpuinfo_extra_clocks_valid, dynamic_info->valid)) {
+    for (unsigned i = 0; i < dynamic_info->extra_clock_count; ++i) {
+      if (dynamic_info->extra_clocks[i].secondary)
+        continue;
+      add_extra_info_item(items, &count, max_items, dynamic_info->extra_clocks[i].name,
+                          dynamic_info->extra_clocks[i].speed, "MHz");
+    }
+  }
+
+  if (options->has_all_info_bar) {
+    if (GPUINFO_STATIC_FIELD_VALID(static_info, n_shared_cores))
+      add_extra_info_item(items, &count, max_items, "NSHC", static_info->n_shared_cores, "");
+    if (GPUINFO_STATIC_FIELD_VALID(static_info, l2cache_size))
+      add_extra_info_item(items, &count, max_items, "L2CF", static_info->l2cache_size, "");
+    if (GPUINFO_STATIC_FIELD_VALID(static_info, n_exec_engines))
+      add_extra_info_item(items, &count, max_items, "NEXC", static_info->n_exec_engines, "");
+    if (IS_VALID(gpuinfo_extra_clocks_valid, dynamic_info->valid)) {
+      for (unsigned i = 0; i < dynamic_info->extra_clock_count; ++i) {
+        if (!dynamic_info->extra_clocks[i].secondary)
+          continue;
+        add_extra_info_item(items, &count, max_items, dynamic_info->extra_clocks[i].name,
+                            dynamic_info->extra_clocks[i].speed, "MHz");
+      }
+    }
+  }
+
+  return count;
+}
+
+// How many fields a device reports is only known once it has been refreshed at
+// least once, which happens after the windows are first laid out, so the
+// reserved rows are revisited on every draw. A device that reports none costs
+// no row at all, which is the usual case outside NVIDIA.
+static void update_extra_info_rows(struct list_head *devices, struct nvtop_interface *interface) {
+  unsigned rows_needed = 0;
+  const unsigned char option_sig = (interface->options.has_gpu_info_bar ? 1u : 0u) |
+                                   (interface->options.has_all_info_bar ? 2u : 0u) |
+                                   (interface->options.hide_device_headers ? 4u : 0u);
+  const bool options_changed = option_sig != interface->extra_info_option_sig;
+
+  if (!interface->options.hide_device_headers &&
+      (interface->options.has_gpu_info_bar || interface->options.has_all_info_bar)) {
+    struct extra_info_item items[MAX_EXTRA_INFO_ITEMS];
+    struct gpu_info *device;
+    unsigned most_fields = 0;
+    list_for_each_entry(device, devices, list) {
+      unsigned visible = collect_extra_info(device, &interface->options, items, MAX_EXTRA_INFO_ITEMS);
+      most_fields = max(most_fields, visible);
+    }
+    rows_needed = (most_fields + EXTRA_INFO_PER_ROW - 1) / EXTRA_INFO_PER_ROW;
+    // The NVLink error counters, when shown, take a dedicated full-width row
+    // above the generic grid.
+    if (interface->options.has_gpu_info_bar && any_device_has_nvlink_active)
+      rows_needed += 1;
+    // A driver that fails one read should not make the whole interface jump:
+    // while the options stay the same rows only ever grow. An option change is
+    // allowed to give rows back.
+    if (!options_changed)
+      rows_needed = max(rows_needed, interface->extra_info_rows);
+  }
+
+  if (rows_needed == interface->extra_info_rows && !options_changed && !interface->relayout_pending)
+    return;
+
+  // Laying the windows out again closes the setup window, so a change made from
+  // there only takes effect once the user is done with it
+  if (interface->setup_win.visible)
+    return;
+
+  interface->extra_info_rows = rows_needed;
+  interface->extra_info_option_sig = option_sig;
+  interface->relayout_pending = false;
+  erase();
+  refresh();
+  delete_all_windows(interface);
+  initialize_all_windows(interface);
+}
+
+static struct gpu_info *get_device_by_id(struct list_head *devices, unsigned id) {
+  struct gpu_info *device;
+  unsigned i = 0;
+  list_for_each_entry(device, devices, list) {
+    if (i++ == id)
+      return device;
+  }
+  return NULL;
+}
+
+// Value of a meter averaging several engines, as the encode, decode or
+// utilization ones: the rate, followed by the busiest engine when the backend
+// measures it, with a shorter label, or not at all, when it does not fit
+static void busiest_engine_meter_value(char *buff, size_t size, WINDOW *win, const char *prelude, bool legacy,
+                                       unsigned rate, bool busiest_valid, unsigned busiest) {
+  int value_space = nvtop_meter_value_space(win, prelude, legacy);
+  snprintf(buff, size, "%u%%", rate);
+  if (!busiest_valid)
+    return;
+  snprintf(buff, size, "%u%%(busiest %u%%)", rate, busiest);
+  if ((int)strlen(buff) > value_space)
+    snprintf(buff, size, "%u%%(max %u%%)", rate, busiest);
+  if ((int)strlen(buff) > value_space)
+    snprintf(buff, size, "%u%%", rate);
+}
+
 static void draw_devices(struct list_head *devices, struct nvtop_interface *interface) {
   struct gpu_info *device;
   unsigned dev_id = 0;
+  bool legacy_meters = !interface_supports_graphical_meters(interface);
+  struct nvtop_meter_glyphs meter_glyphs = nvtop_meter_available_glyphs();
+  struct nvtop_meter_levels meter_levels = interface->options.meter_levels;
 
   list_for_each_entry(device, devices, list) {
     struct device_window *dev = &interface->devices_win[dev_id];
 
+    if (!dev->name_win) {
+      dev_id++;
+      continue;
+    }
+
+    // Headers can sit below earlier devices' charts. While setup is open,
+    // only refresh the headers above the menu's overlay.
+    if (interface->setup_win.visible && getbegy(dev->name_win) >= getbegy(interface->setup_win.clean_space)) {
+      // Still record the encoder and decoder activity, which decides whether
+      // their meters show once setup closes.
+      nvtop_time tnow;
+      nvtop_get_current_time(&tnow);
+      if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, encoder_rate) && device->dynamic_info.encoder_rate > 0)
+        dev->last_encode_seen = tnow;
+      if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, decoder_rate) && device->dynamic_info.decoder_rate > 0)
+        dev->last_decode_seen = tnow;
+      dev_id++;
+      continue;
+    }
+
     wcolor_set(dev->name_win, cyan_color, NULL);
     mvwprintw(dev->name_win, 0, 0, "Device %-2u", dev_id);
     wstandend(dev->name_win);
-    if (GPUINFO_STATIC_FIELD_VALID(&device->static_info, device_name)) {
+    if (GPUINFO_STATIC_FIELD_VALID(&device->static_info, device_name))
       wprintw(dev->name_win, "[%s]", device->static_info.device_name);
-      wnoutrefresh(dev->name_win);
-    } else {
+    else
       wprintw(dev->name_win, "[N/A]");
-      wnoutrefresh(dev->name_win);
+    char sriov_suffix[32];
+    if (sriov_header_suffix(interface, dev_id, sriov_suffix, sizeof(sriov_suffix)) > 0) {
+      wcolor_set(dev->name_win, magenta_color, NULL);
+      wprintw(dev->name_win, "%s", sriov_suffix);
+      wstandend(dev->name_win);
     }
-    bool display_encode = false;
-    bool display_decode = false;
-    encode_decode_show_select(dev, GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, encoder_rate),
-                              GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, decoder_rate),
-                              device->dynamic_info.encoder_rate, device->dynamic_info.decoder_rate,
-                              interface->options.encode_decode_hiding_timer, device->static_info.encode_decode_shared,
-                              &display_encode, &display_decode);
+    wnoutrefresh(dev->name_win);
+    const bool hvx_hmx = device->static_info.auxiliary_utilization == gpuinfo_auxiliary_utilization_hvx_hmx;
+    const bool shared = !hvx_hmx && device->static_info.encode_decode_shared;
+    const bool first_valid = hvx_hmx ? GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, hvx_util_rate)
+                                     : GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, encoder_rate);
+    const bool second_valid = hvx_hmx ? GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, hmx_util_rate)
+                                      : GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, decoder_rate);
+    const unsigned first_rate =
+        first_valid ? (hvx_hmx ? device->dynamic_info.hvx_util_rate : device->dynamic_info.encoder_rate) : 0;
+    const unsigned second_rate =
+        second_valid ? (hvx_hmx ? device->dynamic_info.hmx_util_rate : device->dynamic_info.decoder_rate) : 0;
+    bool display_first = false;
+    bool display_second = false;
+    if (hvx_hmx) {
+      // Keep compute utilization visible at idle and when telemetry is missing.
+      display_first = display_second = true;
+    } else {
+      encode_decode_show_select(dev, first_valid, second_valid, first_rate, second_rate,
+                                interface->options.encode_decode_hiding_timer, shared, &display_first, &display_second);
+    }
 
     WINDOW *gpu_util_win;
     WINDOW *mem_util_win;
-    WINDOW *encode_win = dev->encode_util;
-    WINDOW *decode_win = dev->decode_util;
-    if ((display_encode && display_decode) || (display_decode && device->static_info.encode_decode_shared)) {
+    WINDOW *first_win = dev->encode_util;
+    WINDOW *second_win = dev->decode_util;
+    if ((display_first && display_second) || (display_second && shared)) {
       gpu_util_win = dev->gpu_util_enc_dec;
       mem_util_win = dev->mem_util_enc_dec;
-      if (device->static_info.encode_decode_shared)
-        decode_win = dev->encdec_util;
+      if (shared)
+        second_win = dev->encdec_util;
     } else {
-      if (display_encode || display_decode) {
+      if (display_first || display_second) {
         // If encode only, place at decode location
-        encode_win = dev->decode_util;
+        first_win = dev->decode_util;
         gpu_util_win = dev->gpu_util_no_enc_or_dec;
         mem_util_win = dev->mem_util_no_enc_or_dec;
       } else {
@@ -667,131 +1216,250 @@ static void draw_devices(struct list_head *devices, struct nvtop_interface *inte
       }
     }
     char buff[1024];
-    if (display_encode) {
-      unsigned rate =
-          GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, encoder_rate) ? device->dynamic_info.encoder_rate : 0;
-      snprintf(buff, 1024, "%u%%", rate);
-      draw_percentage_meter(encode_win, "ENC", rate, buff);
-    }
-    if (display_decode) {
-      unsigned rate =
-          GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, decoder_rate) ? device->dynamic_info.decoder_rate : 0;
-      snprintf(buff, 1024, "%u%%", rate);
-      if (device->static_info.encode_decode_shared)
-        draw_percentage_meter(decode_win, "ENC/DEC", rate, buff);
+    if (display_first) {
+      const char *label = hvx_hmx ? "HVX" : "ENC";
+      if (hvx_hmx && !first_valid)
+        snprintf(buff, sizeof(buff), "N/A");
       else
-        draw_percentage_meter(decode_win, "DEC", rate, buff);
+        busiest_engine_meter_value(buff, sizeof(buff), first_win, label, legacy_meters, first_rate,
+                                   !hvx_hmx &&
+                                       GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, encoder_busiest_engine_rate),
+                                   device->dynamic_info.encoder_busiest_engine_rate);
+      nvtop_meter_draw(first_win, label, first_rate, false, 0, buff, legacy_meters, meter_glyphs, meter_levels);
+    }
+    if (display_second) {
+      // A shared meter shows the decoder values, like decoder_rate
+      const char *label = hvx_hmx ? "HMX" : (shared ? "ENC/DEC" : "DEC");
+      if (hvx_hmx && !second_valid)
+        snprintf(buff, sizeof(buff), "N/A");
+      else
+        busiest_engine_meter_value(buff, sizeof(buff), second_win, label, legacy_meters, second_rate,
+                                   !hvx_hmx &&
+                                       GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, decoder_busiest_engine_rate),
+                                   device->dynamic_info.decoder_busiest_engine_rate);
+      nvtop_meter_draw(second_win, label, second_rate, false, 0, buff, legacy_meters, meter_glyphs, meter_levels);
     }
     if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, gpu_util_rate)) {
-      snprintf(buff, 1024, "%u%%", device->dynamic_info.gpu_util_rate);
-      draw_percentage_meter(gpu_util_win, "GPU", device->dynamic_info.gpu_util_rate, buff);
+      if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, gpu_util_busiest_engine_rate)) {
+        // The average of several engines hides a single busy one: the value gives the busiest
+        busiest_engine_meter_value(buff, sizeof(buff), gpu_util_win, DEVICE_UNIT_NAME(device), legacy_meters,
+                                   device->dynamic_info.gpu_util_rate, true,
+                                   device->dynamic_info.gpu_util_busiest_engine_rate);
+        bool effective = GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, effective_load_rate);
+        nvtop_meter_draw(gpu_util_win, DEVICE_UNIT_NAME(device), device->dynamic_info.gpu_util_rate,
+                         effective && interface->options.meter_effective_load,
+                         effective ? device->dynamic_info.effective_load_rate : 0, buff, legacy_meters, meter_glyphs,
+                         meter_levels);
+      } else if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, effective_load_rate)) {
+        int value_space = nvtop_meter_value_space(gpu_util_win, DEVICE_UNIT_NAME(device), legacy_meters);
+        snprintf(buff, 1024, "%u%%(eff %u%%)", device->dynamic_info.gpu_util_rate,
+                 device->dynamic_info.effective_load_rate);
+        if ((int)strlen(buff) > value_space)
+          snprintf(buff, 1024, "%u%%", device->dynamic_info.gpu_util_rate);
+        // Without the overlay, the value still gives the effective load.
+        nvtop_meter_draw(gpu_util_win, DEVICE_UNIT_NAME(device), device->dynamic_info.gpu_util_rate,
+                         interface->options.meter_effective_load, device->dynamic_info.effective_load_rate, buff,
+                         legacy_meters, meter_glyphs, meter_levels);
+      } else {
+        snprintf(buff, 1024, "%u%%", device->dynamic_info.gpu_util_rate);
+        nvtop_meter_draw(gpu_util_win, DEVICE_UNIT_NAME(device), device->dynamic_info.gpu_util_rate, false, 0, buff,
+                         legacy_meters, meter_glyphs, meter_levels);
+      }
     } else {
       snprintf(buff, 1024, "N/A");
-      draw_percentage_meter(gpu_util_win, "GPU", 0, buff);
+      nvtop_meter_draw(gpu_util_win, DEVICE_UNIT_NAME(device), 0, false, 0, buff, legacy_meters, meter_glyphs,
+                       meter_levels);
     }
 
-    if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, total_memory) &&
-        GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, used_memory)) {
-      double total_mem = device->dynamic_info.total_memory;
-      double used_mem = device->dynamic_info.used_memory;
+    struct gpuinfo_memory_display memory_info =
+        gpuinfo_get_memory_display(device, interface->options.gpu_specific_opts[dev_id].show_system_memory);
+    const char *memory_label = memory_info.system_memory ? "RAM" : "MEM";
+    if (memory_info.total_memory_valid && memory_info.used_memory_valid) {
+      double total_mem = memory_info.total_memory;
+      double used_mem = memory_info.used_memory;
       double total_prefixed = total_mem, used_prefixed = used_mem;
       size_t prefix_off;
       for (prefix_off = 0; prefix_off < 5 && total_prefixed >= 1000.; ++prefix_off) {
         total_prefixed /= 1024.;
         used_prefixed /= 1024.;
       }
+      int value_space = nvtop_meter_value_space(mem_util_win, memory_label, legacy_meters);
       snprintf(buff, 1024, "%.3f%s/%.3f%s", used_prefixed, memory_prefix[prefix_off], total_prefixed,
                memory_prefix[prefix_off]);
-      draw_percentage_meter(mem_util_win, "MEM", (unsigned int)(100. * used_mem / total_mem), buff);
-    } else if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, total_memory)) {
-      double total_mem = device->dynamic_info.total_memory;
+      unsigned int mem_percentage = total_mem > 0 ? (unsigned int)(100. * used_mem / total_mem) : 0;
+      if ((int)strlen(buff) > value_space)
+        snprintf(buff, 1024, "%.1f%s/%.1f%s", used_prefixed, memory_prefix[prefix_off], total_prefixed,
+                 memory_prefix[prefix_off]);
+      if ((int)strlen(buff) > value_space)
+        snprintf(buff, 1024, "%u%%", mem_percentage);
+      nvtop_meter_draw(mem_util_win, memory_label, mem_percentage, false, 0, buff, legacy_meters, meter_glyphs,
+                       meter_levels);
+    } else if (memory_info.total_memory_valid) {
+      double total_mem = memory_info.total_memory;
       double total_prefixed = total_mem;
       size_t prefix_off;
       for (prefix_off = 0; prefix_off < 5 && total_prefixed >= 1000.; ++prefix_off) {
         total_prefixed /= 1024.;
       }
+      int value_space = nvtop_meter_value_space(mem_util_win, memory_label, legacy_meters);
       snprintf(buff, 1024, "N/A/%.3f%s", total_prefixed, memory_prefix[prefix_off]);
-      draw_percentage_meter(mem_util_win, "MEM", 0, buff);
+      if ((int)strlen(buff) > value_space)
+        snprintf(buff, 1024, "N/A/%.1f%s", total_prefixed, memory_prefix[prefix_off]);
+      if ((int)strlen(buff) > value_space)
+        snprintf(buff, 1024, "N/A");
+      nvtop_meter_draw(mem_util_win, memory_label, 0, false, 0, buff, legacy_meters, meter_glyphs, meter_levels);
     } else {
       snprintf(buff, 1024, "N/A");
-      draw_percentage_meter(mem_util_win, "MEM", 0, buff);
-    }
-    if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, gpu_temp)) {
-      if (!GPUINFO_STATIC_FIELD_VALID(&device->static_info, temperature_slowdown_threshold))
-        device->static_info.temperature_slowdown_threshold = 0;
-      draw_temp_color(dev->temperature, device->dynamic_info.gpu_temp,
-                      device->static_info.temperature_slowdown_threshold,
-                      !interface->options.temperature_in_fahrenheit);
-    } else {
-      mvwprintw(dev->temperature, 0, 0, "TEMP N/A");
-      waddch(dev->temperature, ACS_DEGREE);
-      if (interface->options.temperature_in_fahrenheit)
-        waddch(dev->temperature, 'F');
-      else
-        waddch(dev->temperature, 'C');
-      mvwchgat(dev->temperature, 0, 0, 4, 0, cyan_color, NULL);
-      wnoutrefresh(dev->temperature);
+      nvtop_meter_draw(mem_util_win, memory_label, 0, false, 0, buff, legacy_meters, meter_glyphs, meter_levels);
     }
 
     // FAN
     if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, fan_speed)) {
-      mvwprintw(dev->fan_speed, 0, 0, " FAN %3u%%  ",
-                device->dynamic_info.fan_speed > 100 ? 100 : device->dynamic_info.fan_speed);
-      mvwchgat(dev->fan_speed, 0, 1, 3, 0, cyan_color, NULL);
-    } else if (device->static_info.integrated_graphics) {
-      mvwprintw(dev->fan_speed, 0, 0, "  CPU-FAN  ");
-      mvwchgat(dev->fan_speed, 0, 2, 7, 0, cyan_color, NULL);
+      if (any_device_has_nvlink_active) {
+        mvwprintw(dev->fan_speed, 0, 0, "FAN %3u%%",
+                  device->dynamic_info.fan_speed > 100 ? 100 : device->dynamic_info.fan_speed);
+        mvwchgat(dev->fan_speed, 0, 0, 3, 0, cyan_color, NULL);
+      } else {
+        mvwprintw(dev->fan_speed, 0, 0, " FAN %3u%%  ",
+                  device->dynamic_info.fan_speed > 100 ? 100 : device->dynamic_info.fan_speed);
+        mvwchgat(dev->fan_speed, 0, 1, 3, 0, cyan_color, NULL);
+      }
     } else if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, fan_rpm)) {
-      mvwprintw(dev->fan_speed, 0, 0, "FAN %4uRPM",
-                device->dynamic_info.fan_rpm > 9999 ? 9999 : device->dynamic_info.fan_rpm);
-      mvwchgat(dev->fan_speed, 0, 0, 3, 0, cyan_color, NULL);
+      // A real tachometer reading is more useful than the "SYS-FAN"
+      // placeholder, which is only a fallback for integrated GPUs with no
+      // fan reporting (this also matches the snapshot output).
+      if (any_device_has_nvlink_active) {
+        mvwprintw(dev->fan_speed, 0, 0, "FAN%3uR",
+                  device->dynamic_info.fan_rpm > 999 ? 999 : device->dynamic_info.fan_rpm);
+        mvwchgat(dev->fan_speed, 0, 0, 3, 0, cyan_color, NULL);
+      } else {
+        mvwprintw(dev->fan_speed, 0, 0, "FAN %4uRPM",
+                  device->dynamic_info.fan_rpm > 9999 ? 9999 : device->dynamic_info.fan_rpm);
+        mvwchgat(dev->fan_speed, 0, 0, 3, 0, cyan_color, NULL);
+      }
+    } else if (device->static_info.integrated_graphics) {
+      // Indicate system cooling when no fan measurement is reported.
+      if (any_device_has_nvlink_active) {
+        mvwprintw(dev->fan_speed, 0, 0, "SYS-FAN");
+        mvwchgat(dev->fan_speed, 0, 0, 7, 0, cyan_color, NULL);
+      } else {
+        mvwprintw(dev->fan_speed, 0, 0, "  SYS-FAN  ");
+        mvwchgat(dev->fan_speed, 0, 2, 7, 0, cyan_color, NULL);
+      }
     } else {
-      mvwprintw(dev->fan_speed, 0, 0, "  FAN N/A  ");
-      mvwchgat(dev->fan_speed, 0, 2, 3, 0, cyan_color, NULL);
+      if (any_device_has_nvlink_active) {
+        mvwprintw(dev->fan_speed, 0, 0, "FAN N/A");
+        mvwchgat(dev->fan_speed, 0, 0, 3, 0, cyan_color, NULL);
+      } else {
+        mvwprintw(dev->fan_speed, 0, 0, "  FAN N/A  ");
+        mvwchgat(dev->fan_speed, 0, 2, 3, 0, cyan_color, NULL);
+      }
     }
     wnoutrefresh(dev->fan_speed);
 
     // GPU CLOCK
     werase(dev->gpu_clock_info);
     if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, gpu_clock_speed))
-      mvwprintw(dev->gpu_clock_info, 0, 0, "GPU %uMHz", device->dynamic_info.gpu_clock_speed);
+      mvwprintw(dev->gpu_clock_info, 0, 0, "%.3s %uMHz", DEVICE_UNIT_NAME(device),
+                device->dynamic_info.gpu_clock_speed);
     else
-      mvwprintw(dev->gpu_clock_info, 0, 0, "GPU N/A MHz");
+      mvwprintw(dev->gpu_clock_info, 0, 0, "%.3s N/A MHz", DEVICE_UNIT_NAME(device));
 
     mvwchgat(dev->gpu_clock_info, 0, 0, 3, 0, cyan_color, NULL);
+    const bool celsius = !interface->options.temperature_in_fahrenheit;
+    unsigned gpu_temp, gpu_temp_threshold;
+    if (gpu_temperature_to_show(device, interface->options.show_hotspot_temperature, &gpu_temp,
+                                &gpu_temp_threshold)) {
+      draw_temp(dev->gpu_clock_info, gpu_temp, gpu_temp_threshold, celsius);
+    } else {
+      mvwprintw(dev->gpu_clock_info, 0, getmaxx(dev->gpu_clock_info) - TEMP_FIELD_WIDTH, " N/A");
+      waddch(dev->gpu_clock_info, ACS_DEGREE);
+      waddch(dev->gpu_clock_info, celsius ? 'C' : 'F');
+    }
     wnoutrefresh(dev->gpu_clock_info);
 
     // MEM CLOCK
-    werase(dev->mem_clock_info);
-    if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, mem_clock_speed))
-      mvwprintw(dev->mem_clock_info, 0, 0, "MEM %uMHz", device->dynamic_info.mem_clock_speed);
-    else
-      mvwprintw(dev->mem_clock_info, 0, 0, "MEM N/A MHz");
-    mvwchgat(dev->mem_clock_info, 0, 0, 3, 0, cyan_color, NULL);
-    wnoutrefresh(dev->mem_clock_info);
+    draw_memory_clock_info(dev->mem_clock_info, device, celsius);
 
     // POWER
-    werase(dev->power_info);
-    if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, power_draw) &&
-        GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, power_draw_max))
-      mvwprintw(dev->power_info, 0, 0, "POW %3u / %3u W", device->dynamic_info.power_draw / 1000,
-                device->dynamic_info.power_draw_max / 1000);
-    else if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, power_draw) &&
-             !GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, power_draw_max))
-      mvwprintw(dev->power_info, 0, 0, "POW %3u W", device->dynamic_info.power_draw / 1000);
-    else if (!GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, power_draw) &&
-             GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, power_draw_max))
-      mvwprintw(dev->power_info, 0, 0, "POW N/A / %3u W", device->dynamic_info.power_draw_max / 1000);
-    else
-      mvwprintw(dev->power_info, 0, 0, "POW N/A W");
-    mvwchgat(dev->power_info, 0, 0, 3, 0, cyan_color, NULL);
-    wnoutrefresh(dev->power_info);
+    draw_power_info(dev->power_info, device);
 
-    // PICe throughput
+    // ECC errors (professional/datacenter cards only; window absent otherwise)
+    if (dev->ecc_info != NULL) {
+      werase(dev->ecc_info);
+      if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, ecc_corrected) ||
+          GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, ecc_uncorrected)) {
+        unsigned long long corrected =
+            GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, ecc_corrected) ? device->dynamic_info.ecc_corrected : 0;
+        unsigned long long uncorrected = GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, ecc_uncorrected)
+                                             ? device->dynamic_info.ecc_uncorrected
+                                             : 0;
+        // Capped to match the device_ecc field width: 3 digits corrected, 2 uncorrected
+        mvwprintw(dev->ecc_info, 0, 0, "ECC %3llu/%2llu", corrected > 999 ? 999 : corrected,
+                  uncorrected > 99 ? 99 : uncorrected);
+        mvwchgat(dev->ecc_info, 0, 0, 3, 0, cyan_color, NULL);
+        // Highlight a non-zero uncorrected count in red: it signals a hardware fault
+        if (uncorrected > 0)
+          mvwchgat(dev->ecc_info, 0, 4, -1, 0, red_color, NULL);
+      }
+      wnoutrefresh(dev->ecc_info);
+    }
+
+    // NVLink info (on same row as power_info, after ECC)
+    if (dev->nvlink_info != NULL) {
+      werase(dev->nvlink_info);
+      struct nvlink_info nvl_info = {0};
+      nvtop_get_nvlink_info(device, &nvl_info);
+      if (nvl_info.supported) {
+        wcolor_set(dev->nvlink_info, cyan_color, NULL);
+        wprintw(dev->nvlink_info, "NVL");
+        wcolor_set(dev->nvlink_info, magenta_color, NULL);
+        if (nvl_info.version > 0)
+          wprintw(dev->nvlink_info, "%u", nvl_info.version);
+        else
+          wprintw(dev->nvlink_info, "?");
+        wstandend(dev->nvlink_info);
+
+        if (nvl_info.num_links > 0) {
+          // Active links: show link count and throughput
+          if (nvl_info.num_links < 10)
+            wprintw(dev->nvlink_info, " %ux ", nvl_info.num_links);
+          else
+            wprintw(dev->nvlink_info, "%ux ", nvl_info.num_links);
+
+          if (nvl_info.has_throughput) {
+            unsigned long long total_kib = nvl_info.aggregate_tx + nvl_info.aggregate_rx;
+            print_data_at_scale(dev->nvlink_info, total_kib);
+          }
+        } else {
+          // No active links (no bridge connected) — show "0x"
+          wprintw(dev->nvlink_info, " 0x");
+        }
+      }
+      wnoutrefresh(dev->nvlink_info);
+    }
+
+    // PCIe gen/width is shown on every platform; on Apple the RX/TX part is
+    // replaced with the chassis slot label (AAPL,slot-name, e.g. "Slot-1")
+    // and the die index for multi-die cards.
     werase(dev->pcie_info);
-    if (device->static_info.integrated_graphics) {
+    if (device->static_info.c2c_attachment) {
+      // The device is attached over NVLink-C2C instead of PCIe, so reporting a
+      // PCIe generation and width would describe a link it does not use. NVML
+      // exposes no byte throughput counter for C2C either, so only the link
+      // count is shown, styled like the PCIe link it replaces.
       wcolor_set(dev->pcie_info, cyan_color, NULL);
-      mvwprintw(dev->pcie_info, 0, 0, "Integrated GPU");
+      mvwprintw(dev->pcie_info, 0, 0, "C2C ");
+      wcolor_set(dev->pcie_info, magenta_color, NULL);
+      wprintw(dev->pcie_info, "LINK ");
+      wstandend(dev->pcie_info);
+      if (GPUINFO_STATIC_FIELD_VALID(&device->static_info, c2c_link_count))
+        wprintw(dev->pcie_info, "%ux", device->static_info.c2c_link_count);
+      else
+        wprintw(dev->pcie_info, "N/A");
+    } else if (device->static_info.integrated_graphics) {
+      wcolor_set(dev->pcie_info, cyan_color, NULL);
+      mvwprintw(dev->pcie_info, 0, 0, "Integrated %s", DEVICE_UNIT_NAME(device));
     } else {
       wcolor_set(dev->pcie_info, cyan_color, NULL);
       mvwprintw(dev->pcie_info, 0, 0, "PCIe ");
@@ -805,59 +1473,111 @@ static void draw_devices(struct list_head *devices, struct nvtop_interface *inte
         wprintw(dev->pcie_info, "N/A");
     }
 
-    wcolor_set(dev->pcie_info, magenta_color, NULL);
-    wprintw(dev->pcie_info, " RX: ");
-    wstandend(dev->pcie_info);
-    if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, pcie_rx))
-      print_pcie_at_scale(dev->pcie_info, device->dynamic_info.pcie_rx);
-    else
-      wprintw(dev->pcie_info, "N/A");
-    wcolor_set(dev->pcie_info, magenta_color, NULL);
-    wprintw(dev->pcie_info, " TX: ");
-    wstandend(dev->pcie_info);
-    if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, pcie_tx))
-      print_pcie_at_scale(dev->pcie_info, device->dynamic_info.pcie_tx);
-    else
-      wprintw(dev->pcie_info, "N/A");
+#if defined(__APPLE__)
+    // On Apple, replace the always-N/A RX/TX display with the chassis
+    // slot + (for multi-die cards) die index. Integrated GPUs have no slot.
+    // The label is budgeted against the remaining window columns so a long
+    // AAPL,slot-name cannot clip the /dieN disambiguator.
+    if (!device->static_info.integrated_graphics && GPUINFO_STATIC_FIELD_VALID(&device->static_info, apple_slot)) {
+      wcolor_set(dev->pcie_info, magenta_color, NULL);
+      wprintw(dev->pcie_info, " slot: ");
+      wstandend(dev->pcie_info);
+
+      char die_suffix[16] = "";
+      int die_width = 0;
+      if (GPUINFO_STATIC_FIELD_VALID(&device->static_info, mpx_die_index)) {
+        die_width = snprintf(die_suffix, sizeof(die_suffix), "/die%u", device->static_info.mpx_die_index);
+        if (die_width < 0 || (size_t)die_width >= sizeof(die_suffix)) {
+          die_suffix[0] = '\0';
+          die_width = 0;
+        }
+      }
+      const int available = getmaxx(dev->pcie_info) - getcurx(dev->pcie_info) - die_width;
+      if (available > 0)
+        wprintw(dev->pcie_info, "%.*s", available, device->static_info.apple_slot);
+      wprintw(dev->pcie_info, "%s", die_suffix);
+    }
+#else
+    if (!device->static_info.c2c_attachment) {
+      // Some devices only report the throughput of both directions together
+      if (!GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, pcie_rx) &&
+          !GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, pcie_tx) &&
+          GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, pcie_throughput)) {
+        wcolor_set(dev->pcie_info, magenta_color, NULL);
+        wprintw(dev->pcie_info, " Throughput: ");
+        wstandend(dev->pcie_info);
+        print_data_at_scale(dev->pcie_info, device->dynamic_info.pcie_throughput);
+      } else {
+        wcolor_set(dev->pcie_info, magenta_color, NULL);
+        wprintw(dev->pcie_info, " RX: ");
+        wstandend(dev->pcie_info);
+        if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, pcie_rx))
+          print_data_at_scale(dev->pcie_info, device->dynamic_info.pcie_rx);
+        else
+          wprintw(dev->pcie_info, "N/A");
+        wcolor_set(dev->pcie_info, magenta_color, NULL);
+        wprintw(dev->pcie_info, " TX: ");
+        wstandend(dev->pcie_info);
+        if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, pcie_tx))
+          print_data_at_scale(dev->pcie_info, device->dynamic_info.pcie_tx);
+        else
+          wprintw(dev->pcie_info, "N/A");
+      }
+    }
+#endif
 
     wnoutrefresh(dev->pcie_info);
 
     if (interface->options.has_gpu_info_bar) {
-      // Number of shader cores
-      werase(dev->shader_cores);
-      wcolor_set(dev->shader_cores, cyan_color, NULL);
-      mvwprintw(dev->shader_cores, 0, 0, "NSHC ");
-      wstandend(dev->shader_cores);
-      if (GPUINFO_STATIC_FIELD_VALID(&device->static_info, n_shared_cores))
-        wprintw(dev->shader_cores, "%u", device->static_info.n_shared_cores);
-      else
-        wprintw(dev->shader_cores, "N/A");
+      // NVLink errors/corrections/ECC (conditional on NVLink)
+      if (dev->nvlink_errors != NULL) {
+        werase(dev->nvlink_errors);
+        unsigned long long err_cnt = 0, cor_cnt = 0, ecc_cnt = 0;
+        if (nvtop_get_nvlink_error_counts(device, &err_cnt, &cor_cnt, &ecc_cnt)) {
+          wcolor_set(dev->nvlink_errors, cyan_color, NULL);
+          wprintw(dev->nvlink_errors, "NVL");
+          wstandend(dev->nvlink_errors);
+          // FLIT errors (field 38)
+          wprintw(dev->nvlink_errors, " FL:");
+          if (err_cnt > 0)
+            wcolor_set(dev->nvlink_errors, red_color, NULL);
+          wprintw(dev->nvlink_errors, "%05u", (unsigned)(err_cnt % 100000));
+          wstandend(dev->nvlink_errors);
+          // ECC data errors (field 160)
+          wprintw(dev->nvlink_errors, " EE:");
+          if (ecc_cnt > 0)
+            wcolor_set(dev->nvlink_errors, red_color, NULL);
+          wprintw(dev->nvlink_errors, "%05u", (unsigned)(ecc_cnt % 100000));
+          wstandend(dev->nvlink_errors);
+          // CRC data errors (field 45)
+          wprintw(dev->nvlink_errors, " CR:");
+          if (cor_cnt > 0)
+            wcolor_set(dev->nvlink_errors, yellow_color, NULL);
+          wprintw(dev->nvlink_errors, "%05u", (unsigned)(cor_cnt % 100000));
+        }
+        wnoutrefresh(dev->nvlink_errors);
+      }
+    }
 
-      wnoutrefresh(dev->shader_cores);
-
-      // L2 cache information
-      werase(dev->l2_cache_size);
-      wcolor_set(dev->l2_cache_size, cyan_color, NULL);
-      mvwprintw(dev->l2_cache_size, 0, 0, "L2CF ");
-      wstandend(dev->l2_cache_size);
-      if (GPUINFO_STATIC_FIELD_VALID(&device->static_info, l2cache_size))
-        wprintw(dev->l2_cache_size, "%u", device->static_info.l2cache_size);
-      else
-        wprintw(dev->l2_cache_size, "N/A");
-
-      wnoutrefresh(dev->l2_cache_size);
-
-      // Number of execution engines
-      werase(dev->exec_engines);
-      wcolor_set(dev->exec_engines, cyan_color, NULL);
-      mvwprintw(dev->exec_engines, 0, 0, "NEXC ");
-      wstandend(dev->exec_engines);
-      if (GPUINFO_STATIC_FIELD_VALID(&device->static_info, n_exec_engines))
-        wprintw(dev->exec_engines, "%u", device->static_info.n_exec_engines);
-      else
-        wprintw(dev->exec_engines, "N/A");
-
-      wnoutrefresh(dev->exec_engines);
+    // Extra GPU info bar fields: clock domains and static specs packed into the
+    // reserved cells. Every slot the layout did not reserve is a NULL window,
+    // so nothing is drawn when the options are off or nothing is reported.
+    struct extra_info_item extra_items[MAX_EXTRA_INFO_ITEMS];
+    unsigned extra_count = collect_extra_info(device, &interface->options, extra_items, MAX_EXTRA_INFO_ITEMS);
+    unsigned extra_slot = 0;
+    for (unsigned i = 0; i < extra_count; ++i) {
+      if (extra_slot >= MAX_EXTRA_INFO_ITEMS || dev->extra_info[extra_slot] == NULL)
+        break;
+      WINDOW *win = dev->extra_info[extra_slot];
+      werase(win);
+      mvwprintw(win, 0, 0, "%s %s", extra_items[i].name, extra_items[i].value);
+      mvwchgat(win, 0, 0, (int)strlen(extra_items[i].name), 0, cyan_color, NULL);
+      wnoutrefresh(win);
+      extra_slot++;
+    }
+    for (; extra_slot < MAX_EXTRA_INFO_ITEMS && dev->extra_info[extra_slot]; ++extra_slot) {
+      werase(dev->extra_info[extra_slot]);
+      wnoutrefresh(dev->extra_info[extra_slot]);
     }
 
     dev_id++;
@@ -868,11 +1588,12 @@ typedef struct {
   unsigned processes_count;
   struct gpuid_and_process {
     unsigned gpu_id;
+    int gpu_root; // SR-IOV root device number, shown in the PF column
     struct gpu_process *process;
   } *processes;
 } all_processes;
 
-static all_processes all_processes_array(struct list_head *devices) {
+static all_processes all_processes_array(struct list_head *devices, const struct nvtop_interface *interface) {
   unsigned total_processes_count = 0;
   struct gpu_info *device;
   unsigned dev_id = 0;
@@ -895,6 +1616,7 @@ static all_processes all_processes_array(struct list_head *devices) {
   list_for_each_entry(device, devices, list) {
     for (unsigned int j = 0; j < device->processes_count; ++j) {
       merged_devices_processes.processes[offset].gpu_id = dev_id;
+      merged_devices_processes.processes[offset].gpu_root = interface_sriov_root(interface, dev_id);
       merged_devices_processes.processes[offset++].process = &device->processes[j];
     }
 
@@ -904,236 +1626,150 @@ static all_processes all_processes_array(struct list_head *devices) {
   return merged_devices_processes;
 }
 
-static int compare_pid_desc(const void *pp1, const void *pp2) {
-  const struct gpuid_and_process *p1 = (const struct gpuid_and_process *)pp1;
-  const struct gpuid_and_process *p2 = (const struct gpuid_and_process *)pp2;
-  return p1->process->pid >= p2->process->pid ? -1 : 1;
-}
-
-static int compare_pid_asc(const void *pp1, const void *pp2) { return compare_pid_desc(pp2, pp1); }
-
-static int compare_username_desc(const void *pp1, const void *pp2) {
-  const struct gpuid_and_process *p1 = (const struct gpuid_and_process *)pp1;
-  const struct gpuid_and_process *p2 = (const struct gpuid_and_process *)pp2;
-  if (GPUINFO_PROCESS_FIELD_VALID(p1->process, user_name) && GPUINFO_PROCESS_FIELD_VALID(p2->process, user_name))
-    return -strcmp(p1->process->user_name, p2->process->user_name);
-  else
-    return 0;
-}
-
-static int compare_username_asc(const void *pp1, const void *pp2) { return compare_username_desc(pp2, pp1); }
-
-static int compare_process_name_desc(const void *pp1, const void *pp2) {
-  const struct gpuid_and_process *p1 = (const struct gpuid_and_process *)pp1;
-  const struct gpuid_and_process *p2 = (const struct gpuid_and_process *)pp2;
-  if (GPUINFO_PROCESS_FIELD_VALID(p1->process, cmdline) && GPUINFO_PROCESS_FIELD_VALID(p2->process, cmdline))
-    return -strcmp(p1->process->cmdline, p2->process->cmdline);
-  else
-    return 0;
-}
-
-static int compare_process_name_asc(const void *pp1, const void *pp2) { return compare_process_name_desc(pp2, pp1); }
-
-static int compare_mem_usage_desc(const void *pp1, const void *pp2) {
-  const struct gpuid_and_process *p1 = (const struct gpuid_and_process *)pp1;
-  const struct gpuid_and_process *p2 = (const struct gpuid_and_process *)pp2;
-  if (GPUINFO_PROCESS_FIELD_VALID(p1->process, gpu_memory_usage) &&
-      GPUINFO_PROCESS_FIELD_VALID(p2->process, gpu_memory_usage))
-    return p1->process->gpu_memory_usage >= p2->process->gpu_memory_usage ? -1 : 1;
-  else
-    return 0;
-}
-
-static int compare_mem_usage_asc(const void *pp1, const void *pp2) { return compare_mem_usage_desc(pp2, pp1); }
-
-static int compare_cpu_usage_desc(const void *pp1, const void *pp2) {
-  const struct gpuid_and_process *p1 = (const struct gpuid_and_process *)pp1;
-  const struct gpuid_and_process *p2 = (const struct gpuid_and_process *)pp2;
-  if (GPUINFO_PROCESS_FIELD_VALID(p1->process, cpu_usage) && GPUINFO_PROCESS_FIELD_VALID(p2->process, cpu_usage))
-    return p1->process->cpu_usage >= p2->process->cpu_usage ? -1 : 1;
-  else
-    return 0;
-}
-
-static int compare_cpu_usage_asc(const void *pp1, const void *pp2) { return compare_cpu_usage_desc(pp2, pp1); }
-
-static int compare_cpu_mem_usage_desc(const void *pp1, const void *pp2) {
-  const struct gpuid_and_process *p1 = (const struct gpuid_and_process *)pp1;
-  const struct gpuid_and_process *p2 = (const struct gpuid_and_process *)pp2;
-  if (GPUINFO_PROCESS_FIELD_VALID(p1->process, cpu_memory_res) &&
-      GPUINFO_PROCESS_FIELD_VALID(p2->process, cpu_memory_res))
-    return p1->process->cpu_memory_res >= p2->process->cpu_memory_res ? -1 : 1;
-  else
-    return 0;
-}
-
-static int compare_cpu_mem_usage_asc(const void *pp1, const void *pp2) { return compare_cpu_mem_usage_desc(pp2, pp1); }
-
-static int compare_gpu_desc(const void *pp1, const void *pp2) {
-  const struct gpuid_and_process *p1 = (const struct gpuid_and_process *)pp1;
-  const struct gpuid_and_process *p2 = (const struct gpuid_and_process *)pp2;
-  return p1->gpu_id >= p2->gpu_id ? -1 : 1;
-}
-
-static int compare_gpu_asc(const void *pp1, const void *pp2) { return -compare_gpu_desc(pp1, pp2); }
-
-static int compare_process_type_desc(const void *pp1, const void *pp2) {
-  const struct gpuid_and_process *p1 = (const struct gpuid_and_process *)pp1;
-  const struct gpuid_and_process *p2 = (const struct gpuid_and_process *)pp2;
-  return (p1->process->type == gpu_process_graphical) != (p2->process->type == gpu_process_graphical);
-}
-
-static int compare_process_type_asc(const void *pp1, const void *pp2) { return -compare_process_name_desc(pp1, pp2); }
-
-static int compare_process_gpu_rate_desc(const void *pp1, const void *pp2) {
-  const struct gpuid_and_process *p1 = (const struct gpuid_and_process *)pp1;
-  const struct gpuid_and_process *p2 = (const struct gpuid_and_process *)pp2;
-  if (GPUINFO_PROCESS_FIELD_VALID(p1->process, gpu_usage) && GPUINFO_PROCESS_FIELD_VALID(p2->process, gpu_usage)) {
-    return p1->process->gpu_usage > p2->process->gpu_usage ? -1 : 1;
-  } else {
-    if (GPUINFO_PROCESS_FIELD_VALID(p1->process, gpu_usage)) {
-      return p1->process->gpu_usage > 0 ? -1 : 0;
-    } else if (GPUINFO_PROCESS_FIELD_VALID(p2->process, gpu_usage)) {
-      return p2->process->gpu_usage > 0 ? 1 : 0;
-    } else {
-      return 0;
-    }
-  }
-}
-
-static int compare_process_gpu_rate_asc(const void *pp1, const void *pp2) {
-  return -compare_process_gpu_rate_desc(pp1, pp2);
-}
-
-static int compare_process_enc_rate_desc(const void *pp1, const void *pp2) {
-  const struct gpuid_and_process *p1 = (const struct gpuid_and_process *)pp1;
-  const struct gpuid_and_process *p2 = (const struct gpuid_and_process *)pp2;
-  if (GPUINFO_PROCESS_FIELD_VALID(p1->process, encode_usage) &&
-      GPUINFO_PROCESS_FIELD_VALID(p2->process, encode_usage)) {
-    return p1->process->encode_usage >= p2->process->encode_usage ? -1 : 1;
-  } else {
-    if (GPUINFO_PROCESS_FIELD_VALID(p1->process, encode_usage)) {
-      return p1->process->encode_usage > 0 ? -1 : 0;
-    } else if (GPUINFO_PROCESS_FIELD_VALID(p2->process, encode_usage)) {
-      return p2->process->encode_usage > 0 ? 1 : 0;
-    } else {
-      return 0;
-    }
-  }
-}
-
-static int compare_process_enc_rate_asc(const void *pp1, const void *pp2) {
-  return -compare_process_enc_rate_desc(pp1, pp2);
-}
-
-static int compare_process_dec_rate_desc(const void *pp1, const void *pp2) {
-  const struct gpuid_and_process *p1 = (const struct gpuid_and_process *)pp1;
-  const struct gpuid_and_process *p2 = (const struct gpuid_and_process *)pp2;
-  if (GPUINFO_PROCESS_FIELD_VALID(p1->process, decode_usage) &&
-      GPUINFO_PROCESS_FIELD_VALID(p2->process, decode_usage)) {
-    return p1->process->decode_usage >= p2->process->decode_usage ? -1 : 1;
-  } else {
-    if (GPUINFO_PROCESS_FIELD_VALID(p1->process, decode_usage)) {
-      return p1->process->decode_usage > 0 ? -1 : 0;
-    } else if (GPUINFO_PROCESS_FIELD_VALID(p2->process, decode_usage)) {
-      return p2->process->decode_usage > 0 ? 1 : 0;
-    } else {
-      return 0;
-    }
-  }
-}
-static int compare_process_dec_rate_asc(const void *pp1, const void *pp2) {
-  return -compare_process_dec_rate_desc(pp1, pp2);
-}
-
-static void sort_process(all_processes all_procs, enum process_field criterion, bool asc_sort) {
-  if (all_procs.processes_count == 0 || !all_procs.processes)
-    return;
-  int (*sort_fun)(const void *, const void *);
-  switch (criterion) {
+static int compare_process_field(const struct gpuid_and_process *p1, const struct gpuid_and_process *p2,
+                                  enum process_field field, bool descending) {
+  const struct gpu_process *a = p1->process, *b = p2->process;
+  bool valid_a = true, valid_b = true;
+  int comparison = 0;
+#define COMPARE_PROCESS_VALUE(member)                                                                                 \
+  valid_a = GPUINFO_PROCESS_FIELD_VALID(a, member);                                                                      \
+  valid_b = GPUINFO_PROCESS_FIELD_VALID(b, member);                                                                      \
+  if (valid_a && valid_b)                                                                                               \
+    comparison = (a->member > b->member) - (a->member < b->member)
+  switch (field) {
   case process_pid:
-    if (asc_sort)
-      sort_fun = compare_pid_asc;
-    else
-      sort_fun = compare_pid_desc;
-    break;
-  case process_user:
-    if (asc_sort)
-      sort_fun = compare_username_asc;
-    else
-      sort_fun = compare_username_desc;
+    comparison = (a->pid > b->pid) - (a->pid < b->pid);
     break;
   case process_gpu_id:
-    if (asc_sort)
-      sort_fun = compare_gpu_asc;
-    else
-      sort_fun = compare_gpu_desc;
+    comparison = (p1->gpu_id > p2->gpu_id) - (p1->gpu_id < p2->gpu_id);
     break;
   case process_type:
-    if (asc_sort)
-      sort_fun = compare_process_type_asc;
-    else
-      sort_fun = compare_process_type_desc;
+    comparison = (a->type > b->type) - (a->type < b->type);
     break;
-  case process_memory:
-    if (asc_sort)
-      sort_fun = compare_mem_usage_asc;
-    else
-      sort_fun = compare_mem_usage_desc;
+  case process_user:
+    valid_a = GPUINFO_PROCESS_FIELD_VALID(a, user_name);
+    valid_b = GPUINFO_PROCESS_FIELD_VALID(b, user_name);
+    if (valid_a && valid_b)
+      comparison = strcmp(a->user_name, b->user_name);
     break;
   case process_command:
-    if (asc_sort)
-      sort_fun = compare_process_name_asc;
-    else
-      sort_fun = compare_process_name_desc;
+    valid_a = GPUINFO_PROCESS_FIELD_VALID(a, cmdline);
+    valid_b = GPUINFO_PROCESS_FIELD_VALID(b, cmdline);
+    if (valid_a && valid_b)
+      comparison = strcmp(a->cmdline, b->cmdline);
+    break;
+  case process_memory:
+    COMPARE_PROCESS_VALUE(gpu_memory_usage);
     break;
   case process_cpu_usage:
-    if (asc_sort)
-      sort_fun = compare_cpu_usage_asc;
-    else
-      sort_fun = compare_cpu_usage_desc;
+    COMPARE_PROCESS_VALUE(cpu_usage);
     break;
   case process_cpu_mem_usage:
-    if (asc_sort)
-      sort_fun = compare_cpu_mem_usage_asc;
-    else
-      sort_fun = compare_cpu_mem_usage_desc;
+    COMPARE_PROCESS_VALUE(cpu_memory_res);
     break;
   case process_gpu_rate:
-    if (asc_sort)
-      sort_fun = compare_process_gpu_rate_asc;
-    else
-      sort_fun = compare_process_gpu_rate_desc;
+    COMPARE_PROCESS_VALUE(gpu_usage);
     break;
   case process_enc_rate:
-    if (asc_sort)
-      sort_fun = compare_process_enc_rate_asc;
-    else
-      sort_fun = compare_process_enc_rate_desc;
+    COMPARE_PROCESS_VALUE(encode_usage);
     break;
   case process_dec_rate:
-    if (asc_sort)
-      sort_fun = compare_process_dec_rate_asc;
-    else
-      sort_fun = compare_process_dec_rate_desc;
+    COMPARE_PROCESS_VALUE(decode_usage);
     break;
   case process_field_count:
-    return;
+    return 0;
   }
-  qsort(all_procs.processes, all_procs.processes_count, sizeof(*all_procs.processes), sort_fun);
+#undef COMPARE_PROCESS_VALUE
+  // Missing values sort last in either direction. Two missing values are tied.
+  if (valid_a != valid_b)
+    return valid_a ? -1 : 1;
+  comparison = (comparison > 0) - (comparison < 0);
+  return descending ? -comparison : comparison;
 }
 
-static void filter_out_nvtop_pid(all_processes *all_procs, struct nvtop_interface *interface) {
-  if (interface->options.filter_nvtop_pid) {
-    for (unsigned procId = 0; procId < all_procs->processes_count; ++procId) {
-      if (all_procs->processes[procId].process->pid == nvtop_pid) {
-        memmove(&all_procs->processes[procId], &all_procs->processes[procId + 1],
-                (all_procs->processes_count - procId - 1) * sizeof(*all_procs->processes));
-        all_procs->processes_count = all_procs->processes_count - 1;
-        break;
-      }
-    }
+// qsort has no context argument; process sorting runs synchronously in the UI.
+static const nvtop_interface_option *process_sort_options;
+
+static int compare_processes(const void *pp1, const void *pp2) {
+  const struct gpuid_and_process *p1 = pp1, *p2 = pp2;
+  for (unsigned i = 0; i < process_sort_options->process_sort_count; ++i) {
+    int comparison = compare_process_field(p1, p2, process_sort_options->process_sort_fields[i],
+                                           process_sort_options->sort_descending_order);
+    if (comparison)
+      return comparison;
   }
+  // Keep exact ties deterministic across refreshes, including a PID on two GPUs.
+  int comparison = compare_process_field(p1, p2, process_pid, false);
+  return comparison ? comparison : compare_process_field(p1, p2, process_gpu_id, false);
+}
+
+static void sort_process(all_processes all_procs, const nvtop_interface_option *options) {
+  if (!all_procs.processes_count || !all_procs.processes || !options->process_sort_count)
+    return;
+  process_sort_options = options;
+  qsort(all_procs.processes, all_procs.processes_count, sizeof(*all_procs.processes), compare_processes);
+  process_sort_options = NULL;
+}
+
+// The filter query is typed in the shortcut bar, hence the process list keeps its full width
+static bool process_option_window_is_open(const struct process_window *process) {
+  return process->option_window.state == nvtop_option_state_kill ||
+         process->option_window.state == nvtop_option_state_sort_by;
+}
+
+static bool process_matches_filter(const struct gpu_process *process, const char *filter) {
+  if (GPUINFO_PROCESS_FIELD_VALID(process, cmdline) && process->cmdline && strcasestr(process->cmdline, filter))
+    return true;
+  if (GPUINFO_PROCESS_FIELD_VALID(process, user_name) && process->user_name && strcasestr(process->user_name, filter))
+    return true;
+  return false;
+}
+
+// The list is normalized by interface_set_hidden_users; names are matched exactly.
+static bool user_in_list(const char *user, const char *list) {
+  size_t user_len = strlen(user);
+  for (const char *name = list; *name;) {
+    size_t name_len = strcspn(name, ",");
+    if (name_len == user_len && strncmp(name, user, user_len) == 0)
+      return true;
+    name += name_len;
+    if (*name == ',')
+      name++;
+  }
+  return false;
+}
+
+static bool process_matches_options(const struct gpu_process *process, const nvtop_interface_option *options) {
+  if (!options)
+    return true;
+  unsigned type_mask = (options->show_graphical_processes ? gpu_process_graphical : 0) |
+                       (options->show_compute_processes ? gpu_process_compute : 0);
+  // Processes of unknown type are always shown, there is nothing to filter on.
+  if (process->type != gpu_process_unknown && !(process->type & type_mask))
+    return false;
+  if (options->filter_user_name[0] && (!GPUINFO_PROCESS_FIELD_VALID(process, user_name) || !process->user_name ||
+                                       strcmp(process->user_name, options->filter_user_name) != 0))
+    return false;
+  if (options->hide_user_names[0] && GPUINFO_PROCESS_FIELD_VALID(process, user_name) && process->user_name &&
+      user_in_list(process->user_name, options->hide_user_names))
+    return false;
+  return true;
+}
+
+static void filter_processes(all_processes *all_procs, struct nvtop_interface *interface) {
+  const nvtop_interface_option *options = &interface->options;
+  unsigned kept = 0;
+  for (unsigned procId = 0; procId < all_procs->processes_count; ++procId) {
+    struct gpu_process *process = all_procs->processes[procId].process;
+    if (options->filter_nvtop_pid && process->pid == nvtop_pid)
+      continue;
+    if (!process_matches_options(process, options))
+      continue;
+    if (interface->process.filter[0] && !process_matches_filter(process, interface->process.filter))
+      continue;
+    all_procs->processes[kept++] = all_procs->processes[procId];
+  }
+  all_procs->processes_count = kept;
 }
 
 static const char *columnName[process_field_count] = {
@@ -1163,10 +1799,11 @@ static void update_selected_offset_with_window_size(unsigned int *selected_row, 
 static char process_print_buffer[process_buffer_line_size];
 
 static void print_processes_on_screen(all_processes all_procs, struct process_window *process,
-                                      enum process_field sort_criterion, process_field_displayed fields_to_display) {
-  WINDOW *win = process->option_window.state == nvtop_option_state_hidden ? process->process_win
-                                                                          : process->process_with_option_win;
+                                      enum process_field sort_criterion, process_field_displayed fields_to_display,
+                                      bool dynamic_memory_units) {
+  WINDOW *win = process_option_window_is_open(process) ? process->process_with_option_win : process->process_win;
   struct gpuid_and_process *processes = all_procs.processes;
+  bool show_pf_column = process_pf_column_shown;
 
   unsigned int rows, cols;
   getmaxyx(win, rows, cols);
@@ -1196,7 +1833,12 @@ static void print_processes_on_screen(all_processes all_procs, struct process_wi
       column_sort_end =
           i == process_command ? process_buffer_line_size - 4 : column_sort_start + sizeof_process_field[i];
     }
-    if (process_is_field_displayed(i, fields_to_display))
+    if (!process_is_field_displayed(i, fields_to_display))
+      continue;
+    if (i == process_gpu_id && show_pf_column)
+      printed +=
+          snprintf(&process_print_buffer[printed], process_buffer_line_size - printed, "%3s %3s ", columnName[i], "PF");
+    else
       printed += snprintf(&process_print_buffer[printed], process_buffer_line_size - printed, "%*s ",
                           sizeof_process_field[i], columnName[i]);
   }
@@ -1242,9 +1884,10 @@ static void print_processes_on_screen(all_processes all_procs, struct process_wi
     }
 
     if (process_is_field_displayed(process_gpu_id, fields_to_display)) {
-      size_t size = snprintf(guid_str, sizeof_process_field[process_gpu_id] + 1, "%u", processes[i].gpu_id);
-      if (size >= sizeof_process_field[process_gpu_id] + 1)
-        pid_str[sizeof_process_field[process_gpu_id]] = '\0';
+      if (show_pf_column)
+        snprintf(guid_str, sizeof(guid_str), "%3u %3d", processes[i].gpu_id, processes[i].gpu_root);
+      else
+        snprintf(guid_str, sizeof(guid_str), "%u", processes[i].gpu_id);
       printed += snprintf(&process_print_buffer[printed], process_buffer_line_size - printed, "%*s ",
                           sizeof_process_field[process_gpu_id], guid_str);
     }
@@ -1294,7 +1937,15 @@ static void print_processes_on_screen(all_processes all_procs, struct process_wi
 
     if (process_is_field_displayed(process_memory, fields_to_display)) {
       if (GPUINFO_PROCESS_FIELD_VALID(processes[i].process, gpu_memory_usage)) {
-        if (GPUINFO_PROCESS_FIELD_VALID(processes[i].process, gpu_memory_percentage)) {
+        if (dynamic_memory_units) {
+          char formatted_memory[sizeof(memory)];
+          format_bytes(formatted_memory, sizeof(formatted_memory), processes[i].process->gpu_memory_usage);
+          if (GPUINFO_PROCESS_FIELD_VALID(processes[i].process, gpu_memory_percentage)) {
+            snprintf(memory, sizeof(memory), "%s %3u%%", formatted_memory, processes[i].process->gpu_memory_percentage);
+          } else {
+            snprintf(memory, sizeof(memory), "%s", formatted_memory);
+          }
+        } else if (GPUINFO_PROCESS_FIELD_VALID(processes[i].process, gpu_memory_percentage)) {
           snprintf(memory, 9 + 1, "%6uMiB", (unsigned)(processes[i].process->gpu_memory_usage / 1048576));
           snprintf(memory + 9, sizeof_process_field[process_memory] - 9 + 1, " %3u%%",
                    processes[i].process->gpu_memory_percentage);
@@ -1319,11 +1970,15 @@ static void print_processes_on_screen(all_processes all_procs, struct process_wi
     }
 
     if (process_is_field_displayed(process_cpu_mem_usage, fields_to_display)) {
-      if (GPUINFO_PROCESS_FIELD_VALID(processes[i].process, cpu_memory_res))
-        snprintf(cpu_mem, sizeof_process_field[process_cpu_mem_usage] + 1, "%zuMiB",
-                 processes[i].process->cpu_memory_res / 1048576);
-      else
+      if (GPUINFO_PROCESS_FIELD_VALID(processes[i].process, cpu_memory_res)) {
+        if (dynamic_memory_units)
+          format_bytes(cpu_mem, sizeof(cpu_mem), processes[i].process->cpu_memory_res);
+        else
+          snprintf(cpu_mem, sizeof_process_field[process_cpu_mem_usage] + 1, "%zuMiB",
+                   processes[i].process->cpu_memory_res / 1048576);
+      } else {
         snprintf(cpu_mem, sizeof_process_field[process_cpu_mem_usage] + 1, "N/A");
+      }
       printed += snprintf(&process_print_buffer[printed], process_buffer_line_size - printed, "%*s ",
                           sizeof_process_field[process_cpu_mem_usage], cpu_mem);
     }
@@ -1388,12 +2043,12 @@ static void draw_processes(struct list_head *devices, struct nvtop_interface *in
     wclear(interface->process.process_with_option_win);
     wnoutrefresh(interface->process.option_window.option_win);
   }
-  if (interface->process.option_window.state != nvtop_option_state_hidden)
+  if (process_option_window_is_open(&interface->process))
     update_process_option_win(interface);
 
-  all_processes all_procs = all_processes_array(devices);
-  filter_out_nvtop_pid(&all_procs, interface);
-  sort_process(all_procs, interface->options.sort_processes_by, !interface->options.sort_descending_order);
+  all_processes all_procs = all_processes_array(devices, interface);
+  filter_processes(&all_procs, interface);
+  sort_process(all_procs, &interface->options);
 
   if (all_procs.processes_count > 0) {
     if (interface->process.selected_row >= all_procs.processes_count)
@@ -1414,8 +2069,10 @@ static void draw_processes(struct list_head *devices, struct nvtop_interface *in
   }
   sizeof_process_field[process_user] = largest_username;
 
-  print_processes_on_screen(all_procs, &interface->process, interface->options.sort_processes_by,
-                            interface->options.process_fields_displayed);
+  print_processes_on_screen(all_procs, &interface->process,
+                            interface->options.process_sort_count ? interface->options.process_sort_fields[0]
+                                                                 : process_field_count,
+                            interface->options.process_fields_displayed, interface->options.dynamic_memory_units);
   free(all_procs.processes);
 }
 
@@ -1553,10 +2210,10 @@ static void update_process_option_win(struct nvtop_interface *interface) {
 }
 
 static const char *option_selection_hidden[] = {
-    "Setup", "Sort", "Kill", "Quit", "Save Config",
+    "Setup", "Filter", "Sort", "Kill", "Quit", "Save Config",
 };
 static const char *option_selection_hidden_num[] = {
-    "2", "6", "9", "10", "12",
+    "2", "4", "6", "9", "10", "12",
 };
 
 static const char *option_selection_sort[][2] = {
@@ -1573,53 +2230,180 @@ static const char *option_selection_kill[][2] = {
 
 static const unsigned int option_selection_width = 8;
 
+bool interface_edit_text(char *text, size_t capacity, struct text_entry_position *position, int key) {
+  size_t length = strlen(text);
+  if (position->cursor > length)
+    position->cursor = length;
+  switch (key) {
+  case KEY_LEFT:
+    if (position->cursor)
+      --position->cursor;
+    break;
+  case KEY_RIGHT:
+    if (position->cursor < length)
+      ++position->cursor;
+    break;
+  case KEY_HOME:
+  case 1: // Ctrl+A
+    position->cursor = 0;
+    break;
+  case KEY_END:
+  case 5: // Ctrl+E
+    position->cursor = length;
+    break;
+  case 21: // Ctrl+U
+    text[0] = '\0';
+    *position = (struct text_entry_position){0};
+    return true;
+  case KEY_BACKSPACE:
+  case 127:
+  case 8:
+    if (position->cursor) {
+      --position->cursor;
+      memmove(text + position->cursor, text + position->cursor + 1, length - position->cursor);
+      return true;
+    }
+    break;
+  case KEY_DC:
+    if (position->cursor < length) {
+      memmove(text + position->cursor, text + position->cursor + 1, length - position->cursor);
+      return true;
+    }
+    break;
+  default:
+    if (key >= ' ' && key <= '~' && length + 1 < capacity) {
+      memmove(text + position->cursor + 1, text + position->cursor, length - position->cursor + 1);
+      text[position->cursor++] = (char)key;
+      return true;
+    }
+    break;
+  }
+  return false;
+}
+
+void interface_draw_text_entry(WINDOW *window, const char *text, struct text_entry_position *position, int width) {
+  if (width <= 0)
+    return;
+  size_t length = strlen(text);
+  if (position->cursor > length)
+    position->cursor = length;
+  // Reserve a cell for the cursor after the last character. On resize or
+  // deletion, pull the viewport back so it does not show unnecessary blanks.
+  size_t last_offset = length + 1 > (size_t)width ? length + 1 - width : 0;
+  if (position->offset > last_offset)
+    position->offset = last_offset;
+  if (position->cursor < position->offset)
+    position->offset = position->cursor;
+  if (position->cursor - position->offset >= (size_t)width)
+    position->offset = position->cursor - width + 1;
+  int row = getcury(window), col = getcurx(window);
+  wattr_set(window, A_NORMAL, cyan_color, NULL);
+  whline(window, ' ', width);
+  waddnstr(window, text + position->offset, width);
+  mvwchgat(window, row, col + position->cursor - position->offset, 1, A_STANDOUT, cyan_color, NULL);
+  wstandend(window);
+  wmove(window, row, col + width);
+}
+
+// Leave the final cell unused so a one-row window never wraps while drawing.
+static void draw_bounded_shortcut(WINDOW *window, const char *key, const char *description) {
+  char label[64];
+  snprintf(label, sizeof(label), "%s: ", key);
+  int available = getmaxx(window) - getcurx(window) - 1;
+  if (available <= 0)
+    return;
+  waddnstr(window, label, available);
+  available = getmaxx(window) - getcurx(window) - 1;
+  if (available <= 0)
+    return;
+  wattr_set(window, A_NORMAL, cyan_color, NULL);
+  snprintf(label, sizeof(label), "%-*s", option_selection_width, description);
+  waddnstr(window, label, available);
+  wstandend(window);
+}
+
+// Filter, Sort and Kill are meaningless without a process list on screen
+static bool process_list_shown(const nvtop_interface_option *options) {
+  return !options->hide_processes_list && process_field_displayed_count(options->process_fields_displayed) > 0;
+}
+
 static void draw_process_shortcuts(struct nvtop_interface *interface) {
-  if (interface->process.option_window.state == interface->process.option_window.previous_state)
+  struct option_window *option_window = &interface->process.option_window;
+  bool list_shown = process_list_shown(&interface->options);
+  bool filter_shown = list_shown && interface->process.filter[0];
+  if (option_window->state == option_window->previous_state && option_window->state != nvtop_option_state_filter &&
+      list_shown == option_window->previous_list_shown && filter_shown == option_window->previous_filter_shown)
     return;
   WINDOW *win = interface->shortcut_window;
   enum nvtop_option_window_state current_state = interface->process.option_window.state;
   wmove(win, 0, 0);
   switch (current_state) {
   case nvtop_option_state_hidden:
-    for (size_t i = 0; i < ARRAY_SIZE(option_selection_hidden); ++i) {
-      if (interface->options.hide_processes_list &&
-          (strcmp(option_selection_hidden_num[i], "6") == 0 || strcmp(option_selection_hidden_num[i], "9") == 0))
-        continue;
-
-      if (process_field_displayed_count(interface->options.process_fields_displayed) > 0 || (i != 1 && i != 2)) {
-        wprintw(win, "F%s", option_selection_hidden_num[i]);
-        wattr_set(win, A_STANDOUT, cyan_color, NULL);
-        wprintw(win, "%-*s", option_selection_width, option_selection_hidden[i]);
+    // A query kept while the process list is hidden applies again once it is shown.
+    if (filter_shown) {
+      // Put the active query first, so it remains visible on narrow terminals.
+      int available = getmaxx(win) - 1;
+      waddnstr(win, "Filter: ", available);
+      int query_cols = available / 2 - getcurx(win) - 2;
+      if (query_cols < 1)
+        query_cols = available - getcurx(win);
+      if (query_cols > 0) {
+        size_t length = strlen(interface->process.filter);
+        wattr_set(win, A_NORMAL, cyan_color, NULL);
+        waddnstr(win, interface->process.filter, query_cols);
+        if (length > (size_t)query_cols && query_cols >= 3) {
+          int end_col = getcurx(win);
+          mvwhline(win, 0, end_col - 3, '.', 3);
+          wmove(win, 0, end_col);
+        }
         wstandend(win);
       }
+      available = getmaxx(win) - getcurx(win) - 1;
+      if (available > 0)
+        waddnstr(win, "  ", available);
+    }
+    for (size_t i = 0; i < ARRAY_SIZE(option_selection_hidden); ++i) {
+      const char *num = option_selection_hidden_num[i];
+      bool needs_process_list = strcmp(num, "4") == 0 || strcmp(num, "6") == 0 || strcmp(num, "9") == 0;
+      if (needs_process_list && !list_shown)
+        continue;
+
+      char key[8];
+      snprintf(key, sizeof(key), "F%s", num);
+      draw_bounded_shortcut(win, key, option_selection_hidden[i]);
     }
     break;
+  case nvtop_option_state_filter: {
+    int available = getmaxx(win) - 1;
+    waddnstr(win, "Filter: ", available);
+    available -= getcurx(win);
+    const char *hint = "  Enter: Apply  ESC: Clear";
+    if (available < (int)strlen(hint) + 8)
+      hint = available >= 21 ? "  Enter: Apply" : "";
+    int field_width = available - strlen(hint);
+    interface_draw_text_entry(win, interface->process.filter, &interface->process.filter_position, field_width);
+    waddnstr(win, hint, getmaxx(win) - getcurx(win) - 1);
+    break;
+  }
   case nvtop_option_state_kill:
     for (size_t i = 0; i < ARRAY_SIZE(option_selection_kill); ++i) {
-      wprintw(win, "%s", option_selection_kill[i][0]);
-      wattr_set(win, A_STANDOUT, cyan_color, NULL);
-      wprintw(win, "%-*s", option_selection_width, option_selection_kill[i][1]);
-      wstandend(win);
+      draw_bounded_shortcut(win, option_selection_kill[i][0], option_selection_kill[i][1]);
     }
     break;
   case nvtop_option_state_sort_by:
     for (size_t i = 0; i < ARRAY_SIZE(option_selection_sort); ++i) {
-      wprintw(win, "%s", option_selection_sort[i][0]);
-      wattr_set(win, A_STANDOUT, cyan_color, NULL);
-      wprintw(win, "%-*s", option_selection_width, option_selection_sort[i][1]);
-      wstandend(win);
+      draw_bounded_shortcut(win, option_selection_sort[i][0], option_selection_sort[i][1]);
     }
     break;
   default:
     break;
   }
   wclrtoeol(win);
-  unsigned int cur_col, tmp;
-  (void)tmp;
-  getyx(win, tmp, cur_col);
-  mvwchgat(win, 0, cur_col, -1, A_STANDOUT, cyan_color, NULL);
+  draw_shortcut_bar_hostname(win);
   wnoutrefresh(win);
-  interface->process.option_window.previous_state = current_state;
+  option_window->previous_state = current_state;
+  option_window->previous_list_shown = list_shown;
+  option_window->previous_filter_shown = filter_shown;
 }
 
 static void draw_shortcuts(struct nvtop_interface *interface) {
@@ -1630,14 +2414,24 @@ static void draw_shortcuts(struct nvtop_interface *interface) {
   }
 }
 
+// Consecutive samples of the other memory kind before the memory graph switches.
+#define MEMORY_PLOT_SWITCH_SAMPLES 3
+
 void save_current_data_to_ring(struct list_head *devices, struct nvtop_interface *interface) {
+  // Hidden charts draw no history, so do not collect any
+  if (interface->options.hide_plots)
+    return;
   struct gpu_info *device;
   unsigned dev_id = 0;
 
   list_for_each_entry(device, devices, list) {
+    struct gpuinfo_memory_display memory_info =
+        gpuinfo_get_memory_display(device, interface->options.gpu_specific_opts[dev_id].show_system_memory);
     unsigned data_index = 0;
     for (enum plot_information info = plot_gpu_rate; info < plot_information_count; ++info) {
       if (plot_isset_draw_info(info, interface->options.gpu_specific_opts[dev_id].to_draw)) {
+        // The ring buffer has no missing-sample representation. Zero is the best we can do
+        // for unqueried GPU metrics during runtime suspend; headers and JSON retain N/A/null.
         unsigned data_val = 0;
         switch (info) {
         case plot_gpu_rate:
@@ -1645,9 +2439,43 @@ void save_current_data_to_ring(struct list_head *devices, struct nvtop_interface
             data_val = device->dynamic_info.gpu_util_rate;
           break;
         case plot_gpu_mem_rate:
-          if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, mem_util_rate))
-            data_val = device->dynamic_info.mem_util_rate;
+        {
+          // A graph must not relabel historical GPU usage as system RAM (or
+          // vice versa) when allocation accounting becomes unavailable. Only
+          // switch, clearing the history, once the other kind has persisted:
+          // until then, repeat the last value rather than plot a sample of a
+          // different kind for a transient accounting failure.
+          struct device_window *dev_win = &interface->devices_win[dev_id];
+          // An empty graph shows whichever kind its first sample has, and the
+          // user switching the displayed memory switches the graph at once, if
+          // that changes what this device displays.
+          bool system_option = interface->options.gpu_specific_opts[dev_id].show_system_memory;
+          if (dev_win->memory_plot_system_option != system_option) {
+            dev_win->memory_plot_system_option = system_option;
+            if (dev_win->memory_plot_system_memory != memory_info.system_memory) {
+              interface_ring_buffer_empty_select(&interface->saved_data_ring, dev_id, data_index);
+              dev_win->memory_plot_system_memory = memory_info.system_memory;
+              dev_win->memory_plot_switch_samples = 0;
+            }
+          }
+          if (!interface_ring_buffer_data_stored(&interface->saved_data_ring, dev_id, data_index))
+            dev_win->memory_plot_system_memory = memory_info.system_memory;
+          if (dev_win->memory_plot_system_memory == memory_info.system_memory) {
+            dev_win->memory_plot_switch_samples = 0;
+          } else if (++dev_win->memory_plot_switch_samples >= MEMORY_PLOT_SWITCH_SAMPLES) {
+            interface_ring_buffer_empty_select(&interface->saved_data_ring, dev_id, data_index);
+            dev_win->memory_plot_system_memory = memory_info.system_memory;
+            dev_win->memory_plot_switch_samples = 0;
+          }
+          if (dev_win->memory_plot_system_memory != memory_info.system_memory) {
+            unsigned stored = interface_ring_buffer_data_stored(&interface->saved_data_ring, dev_id, data_index);
+            if (stored)
+              data_val = interface_ring_buffer_get(&interface->saved_data_ring, dev_id, data_index, stored - 1);
+          } else if (memory_info.mem_util_rate_valid) {
+            data_val = memory_info.mem_util_rate;
+          }
           break;
+        }
         case plot_encoder_rate:
           if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, encoder_rate))
             data_val = device->dynamic_info.encoder_rate;
@@ -1656,19 +2484,27 @@ void save_current_data_to_ring(struct list_head *devices, struct nvtop_interface
           if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, decoder_rate))
             data_val = device->dynamic_info.decoder_rate;
           break;
-        case plot_gpu_temperature:
-          if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, gpu_temp)) {
-            data_val = device->dynamic_info.gpu_temp;
-            if (data_val > 100)
-              data_val = 100u;
-          }
-          break;
+        case plot_gpu_temperature: {
+          unsigned temp, threshold;
+          if (gpu_temperature_to_show(device, interface->options.show_hotspot_temperature, &temp, &threshold))
+            data_val = temp > 100 ? 100u : temp;
+        } break;
         case plot_gpu_power_draw_rate:
-          if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, power_draw) &&
-              GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, power_draw_max)) {
-            data_val = device->dynamic_info.power_draw * 100 / device->dynamic_info.power_draw_max;
-            if (data_val > 100)
-              data_val = 100u;
+          if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, power_draw)) {
+            if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, power_draw_max) &&
+                device->dynamic_info.power_draw_max > 0) {
+              data_val = device->dynamic_info.power_draw * 100 / device->dynamic_info.power_draw_max;
+              if (data_val > 100)
+                data_val = 100u;
+            } else {
+              // Without a power limit (e.g. Apple Silicon) a percentage would always be
+              // zero, so plot whole watts on the same 0..100 scale as temperature.
+              data_val = device->dynamic_info.power_draw / 1000;
+              if (data_val > 100)
+                data_val = 100u;
+            }
+          } else {
+            data_val = 0;
           }
           break;
         case plot_fan_speed:
@@ -1678,14 +2514,43 @@ void save_current_data_to_ring(struct list_head *devices, struct nvtop_interface
           break;
         case plot_gpu_clock_rate:
           if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, gpu_clock_speed) &&
-              GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, gpu_clock_speed_max)) {
+              GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, gpu_clock_speed_max) &&
+              device->dynamic_info.gpu_clock_speed_max > 0) {
             data_val = device->dynamic_info.gpu_clock_speed * 100 / device->dynamic_info.gpu_clock_speed_max;
+            if (data_val > 100)
+              data_val = 100u;
           }
           break;
         case plot_gpu_mem_clock_rate:
           if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, mem_clock_speed) &&
-              GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, mem_clock_speed_max)) {
+              GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, mem_clock_speed_max) &&
+              device->dynamic_info.mem_clock_speed_max > 0) {
             data_val = device->dynamic_info.mem_clock_speed * 100 / device->dynamic_info.mem_clock_speed_max;
+            if (data_val > 100)
+              data_val = 100u;
+          }
+          break;
+        case plot_effective_load_rate:
+          if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, effective_load_rate)) {
+            data_val = device->dynamic_info.effective_load_rate;
+          }
+          break;
+        case plot_pcie_rx_rate:
+          if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, pcie_rx))
+            data_val = pcie_load_percent(device->dynamic_info.pcie_rx, &device->static_info);
+          break;
+        case plot_pcie_tx_rate:
+          if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, pcie_tx))
+            data_val = pcie_load_percent(device->dynamic_info.pcie_tx, &device->static_info);
+          break;
+        case plot_hvx_util_rate:
+          if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, hvx_util_rate)) {
+            data_val = device->dynamic_info.hvx_util_rate;
+          }
+          break;
+        case plot_hmx_util_rate:
+          if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, hmx_util_rate)) {
+            data_val = device->dynamic_info.hmx_util_rate;
           }
           break;
         case plot_information_count:
@@ -1700,7 +2565,23 @@ void save_current_data_to_ring(struct list_head *devices, struct nvtop_interface
   }
 }
 
-static unsigned populate_plot_data_from_ring_buffer(const struct nvtop_interface *interface,
+// "GPU0 45%" and "GPU0 12.3GiB" for the usage and the device memory, the latest value appended to the label otherwise
+static void legend_with_latest_value(char legend[PLOT_MAX_LEGEND_SIZE], enum plot_information info, const char *unit,
+                                     unsigned dev_id, const struct gpu_info *device, bool system_memory,
+                                     unsigned latest) {
+  if (info == plot_gpu_rate) {
+    snprintf(legend, PLOT_MAX_LEGEND_SIZE, "%s%u %u%%", unit, dev_id, latest);
+  } else if (info == plot_gpu_mem_rate && !system_memory && device &&
+             GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, used_memory)) {
+    snprintf(legend, PLOT_MAX_LEGEND_SIZE, "%s%u %.1fGiB", unit, dev_id,
+             device->dynamic_info.used_memory / (1024. * 1024. * 1024.));
+  } else {
+    size_t len = strlen(legend);
+    snprintf(legend + len, PLOT_MAX_LEGEND_SIZE - len, " %u", latest);
+  }
+}
+
+static unsigned populate_plot_data_from_ring_buffer(struct list_head *devices, const struct nvtop_interface *interface,
                                                     struct plot_window *plot_win, unsigned size_data_buff,
                                                     double data[size_data_buff],
                                                     char plot_legend[MAX_LINES_PER_PLOT][PLOT_MAX_LEGEND_SIZE]) {
@@ -1714,51 +2595,78 @@ static unsigned populate_plot_data_from_ring_buffer(const struct nvtop_interface
   }
 
   assert(total_to_draw > 0);
-  assert(size_data_buff % total_to_draw == 0);
   unsigned max_data_to_copy = size_data_buff / total_to_draw;
-  double(*data_split)[total_to_draw] = (double(*)[total_to_draw])data;
+  double (*data_split)[total_to_draw] = (double (*)[total_to_draw])data;
 
   unsigned in_processing = 0;
   for (unsigned i = 0; i < plot_win->num_devices_to_plot; ++i) {
     unsigned dev_id = plot_win->devices_ids[i];
     plot_info_to_draw to_draw = interface->options.gpu_specific_opts[dev_id].to_draw;
+    struct gpu_info *device = get_device_by_id(devices, dev_id);
+    // The chart title identifies the device when its header is hidden.
+    const char *unit = interface->options.hide_device_headers ? "" : device ? DEVICE_UNIT_NAME(device) : "GPU";
+    const char *memory_label = interface->devices_win[dev_id].memory_plot_system_memory ? "ram" : "mem";
     unsigned data_ring_index = 0;
     for (enum plot_information info = plot_gpu_rate; info < plot_information_count; ++info) {
       if (plot_isset_draw_info(info, to_draw)) {
         // Populate the legend
         switch (info) {
         case plot_gpu_rate:
-          snprintf(plot_legend[in_processing], PLOT_MAX_LEGEND_SIZE, "GPU%u %%", dev_id);
+          snprintf(plot_legend[in_processing], PLOT_MAX_LEGEND_SIZE, "%s%u %%", unit, dev_id);
           break;
         case plot_gpu_mem_rate:
-          snprintf(plot_legend[in_processing], PLOT_MAX_LEGEND_SIZE, "GPU%u mem%%", dev_id);
+          snprintf(plot_legend[in_processing], PLOT_MAX_LEGEND_SIZE, "%s%u %s%%", unit, dev_id, memory_label);
           break;
         case plot_encoder_rate:
-          snprintf(plot_legend[in_processing], PLOT_MAX_LEGEND_SIZE, "GPU%u encode%%", dev_id);
+          snprintf(plot_legend[in_processing], PLOT_MAX_LEGEND_SIZE, "%s%u encode%%", unit, dev_id);
           break;
         case plot_decoder_rate:
-          snprintf(plot_legend[in_processing], PLOT_MAX_LEGEND_SIZE, "GPU%u decode%%", dev_id);
+          snprintf(plot_legend[in_processing], PLOT_MAX_LEGEND_SIZE, "%s%u decode%%", unit, dev_id);
           break;
         case plot_gpu_temperature:
-          snprintf(plot_legend[in_processing], PLOT_MAX_LEGEND_SIZE, "GPU%u temp(c)", dev_id);
+          snprintf(plot_legend[in_processing], PLOT_MAX_LEGEND_SIZE, "%s%u temp(c)", unit, dev_id);
           break;
         case plot_gpu_power_draw_rate:
-          snprintf(plot_legend[in_processing], PLOT_MAX_LEGEND_SIZE, "GPU%u power%%", dev_id);
+          if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, power_draw_max) &&
+              device->dynamic_info.power_draw_max > 0)
+            snprintf(plot_legend[in_processing], PLOT_MAX_LEGEND_SIZE, "%s%u power%%", unit, dev_id);
+          else
+            snprintf(plot_legend[in_processing], PLOT_MAX_LEGEND_SIZE, "%s%u power(W)", unit, dev_id);
           break;
         case plot_fan_speed:
-          snprintf(plot_legend[in_processing], PLOT_MAX_LEGEND_SIZE, "GPU%u fan%%", dev_id);
+          snprintf(plot_legend[in_processing], PLOT_MAX_LEGEND_SIZE, "%s%u fan%%", unit, dev_id);
           break;
         case plot_gpu_clock_rate:
-          snprintf(plot_legend[in_processing], PLOT_MAX_LEGEND_SIZE, "GPU%u clock%%", dev_id);
+          snprintf(plot_legend[in_processing], PLOT_MAX_LEGEND_SIZE, "%s%u clock%%", unit, dev_id);
           break;
         case plot_gpu_mem_clock_rate:
-          snprintf(plot_legend[in_processing], PLOT_MAX_LEGEND_SIZE, "GPU%u mem clock%%", dev_id);
+          snprintf(plot_legend[in_processing], PLOT_MAX_LEGEND_SIZE, "%s%u mem clock%%", unit, dev_id);
+          break;
+        case plot_effective_load_rate:
+          snprintf(plot_legend[in_processing], PLOT_MAX_LEGEND_SIZE, "%s%u eff. load%%", unit, dev_id);
+          break;
+        case plot_hvx_util_rate:
+          snprintf(plot_legend[in_processing], PLOT_MAX_LEGEND_SIZE, "%s%u HVX%%", unit, dev_id);
+          break;
+        case plot_hmx_util_rate:
+          snprintf(plot_legend[in_processing], PLOT_MAX_LEGEND_SIZE, "%s%u HMX%%", unit, dev_id);
+          break;
+        case plot_pcie_rx_rate:
+          snprintf(plot_legend[in_processing], PLOT_MAX_LEGEND_SIZE, "%s%u PCIe RX%%", unit, dev_id);
+          break;
+        case plot_pcie_tx_rate:
+          snprintf(plot_legend[in_processing], PLOT_MAX_LEGEND_SIZE, "%s%u PCIe TX%%", unit, dev_id);
           break;
         case plot_information_count:
           break;
         }
         // Copy the data
         unsigned data_in_ring = interface_ring_buffer_data_stored(&interface->saved_data_ring, dev_id, data_ring_index);
+        if (interface->options.plot_legend_values && data_in_ring > 0)
+          legend_with_latest_value(plot_legend[in_processing], info, unit, dev_id, device,
+                                   interface->devices_win[dev_id].memory_plot_system_memory,
+                                   interface_ring_buffer_get(&interface->saved_data_ring, dev_id, data_ring_index,
+                                                             data_in_ring - 1));
         if (interface->options.plot_left_to_right) {
           for (unsigned j = 0; j < data_in_ring && j < max_data_to_copy; ++j) {
             data_split[j][in_processing] =
@@ -1778,18 +2686,19 @@ static unsigned populate_plot_data_from_ring_buffer(const struct nvtop_interface
   return total_to_draw;
 }
 
-static void draw_plots(struct nvtop_interface *interface) {
+static void draw_plots(struct list_head *devices, struct nvtop_interface *interface) {
   for (unsigned plot_id = 0; plot_id < interface->num_plots; ++plot_id) {
     werase(interface->plots[plot_id].plot_window);
 
     char plot_legend[MAX_LINES_PER_PLOT][PLOT_MAX_LEGEND_SIZE];
 
-    unsigned num_lines =
-        populate_plot_data_from_ring_buffer(interface, &interface->plots[plot_id], interface->plots[plot_id].num_data,
-                                            interface->plots[plot_id].data, plot_legend);
+    unsigned num_lines = populate_plot_data_from_ring_buffer(devices, interface, &interface->plots[plot_id],
+                                                             interface->plots[plot_id].num_data,
+                                                             interface->plots[plot_id].data, plot_legend);
 
-    nvtop_line_plot(interface->plots[plot_id].plot_window, interface->plots[plot_id].num_data,
-                    interface->plots[plot_id].data, num_lines, !interface->options.plot_left_to_right, plot_legend);
+    nvtop_line_plot(interface->plots[plot_id].plot_window, interface->plots[plot_id].num_data / num_lines,
+                    interface->plots[plot_id].data, num_lines, interface->options.plot_style,
+                    interface->options.plot_left_to_right, &interface->plots[plot_id].braille, plot_legend);
 
     wnoutrefresh(interface->plots[plot_id].plot_window);
   }
@@ -1797,9 +2706,10 @@ static void draw_plots(struct nvtop_interface *interface) {
 
 void draw_gpu_info_ncurses(unsigned devices_count, struct list_head *devices, struct nvtop_interface *interface) {
 
+  update_extra_info_rows(devices, interface);
   draw_devices(devices, interface);
   if (!interface->setup_win.visible) {
-    draw_plots(interface);
+    draw_plots(devices, interface);
     draw_processes(devices, interface);
   } else {
     draw_setup_window(devices_count, devices, interface);
@@ -1813,6 +2723,10 @@ void update_window_size_to_terminal_size(struct nvtop_interface *inter) {
   erase();
   refresh();
   refresh();
+  // Setup changes need the current extra header rows before rebuilding. Let
+  // the next draw combine that pending layout with the new terminal size.
+  if (inter->relayout_pending)
+    return;
   delete_all_windows(inter);
   initialize_all_windows(inter);
 }
@@ -1822,6 +2736,11 @@ bool is_escape_for_quit(struct nvtop_interface *interface) {
     return true;
   else
     return false;
+}
+
+bool interface_escape_clears_filter(const struct nvtop_interface *interface) {
+  return interface->process.option_window.state == nvtop_option_state_hidden && !interface->setup_win.visible &&
+         interface->process.filter[0] && process_list_shown(&interface->options);
 }
 
 static void option_do_kill(struct nvtop_interface *interface) {
@@ -1841,7 +2760,7 @@ static void option_change_sort(struct nvtop_interface *interface) {
   for (enum process_field i = process_pid; i < process_field_count; ++i) {
     if (process_is_field_displayed(i, interface->options.process_fields_displayed)) {
       if (index == interface->process.option_window.selected_row - 1) {
-        interface->options.sort_processes_by = i;
+        interface_set_process_sort(&interface->options, i);
         return;
       }
       index++;
@@ -1849,12 +2768,58 @@ static void option_change_sort(struct nvtop_interface *interface) {
   }
 }
 
+// While the filter is being typed every key edits the query, only the process list selection keeps moving
+static void handle_process_filter_keypress(int keyId, struct nvtop_interface *interface) {
+  struct process_window *process = &interface->process;
+  switch (keyId) {
+  case 27: // ESC
+    process->filter[0] = '\0';
+    process->filter_position = (struct text_entry_position){0};
+    process->option_window.state = nvtop_option_state_hidden;
+    break;
+  case '\n':
+  case KEY_ENTER:
+    process->option_window.state = nvtop_option_state_hidden;
+    break;
+  case KEY_UP:
+    if (process->selected_row != 0)
+      process->selected_row--;
+    break;
+  case KEY_DOWN:
+    process->selected_row++;
+    break;
+  default:
+    interface_edit_text(process->filter, sizeof(process->filter), &process->filter_position, keyId);
+    break;
+  }
+}
+
+bool interface_is_typing_filter(const struct nvtop_interface *interface) {
+  return !interface->setup_win.visible && interface->process.option_window.state == nvtop_option_state_filter;
+}
+
+bool interface_is_typing_text(const struct nvtop_interface *interface) {
+  return interface_is_typing_filter(interface) ||
+         (interface->setup_win.visible && interface->setup_win.editing_text);
+}
+
 void interface_key(int keyId, struct nvtop_interface *interface) {
   if (interface->setup_win.visible) {
     handle_setup_win_keypress(keyId, interface);
     return;
   }
+  if (interface->process.option_window.state == nvtop_option_state_filter) {
+    handle_process_filter_keypress(keyId, interface);
+    return;
+  }
   switch (keyId) {
+  case KEY_F(4):
+  case '/':
+    if (process_list_shown(&interface->options) && interface->process.option_window.state == nvtop_option_state_hidden) {
+      interface->process.option_window.state = nvtop_option_state_filter;
+      interface->process.filter_position.cursor = strlen(interface->process.filter);
+    }
+    break;
   case KEY_F(2):
     if (interface->process.option_window.state == nvtop_option_state_hidden && !interface->setup_win.visible) {
       show_setup_window(interface);
@@ -1868,6 +2833,8 @@ void interface_key(int keyId, struct nvtop_interface *interface) {
         interface->process.option_window.state == nvtop_option_state_hidden) {
       interface->process.option_window.state = nvtop_option_state_kill;
       interface->process.option_window.selected_row = 0;
+      interface->process.option_window.last_key_was_number = false;
+      interface->process.option_window.input_number = 0;
     }
     break;
   case KEY_F(6):
@@ -1940,11 +2907,47 @@ void interface_key(int keyId, struct nvtop_interface *interface) {
     }
     break;
   case 27:
+    if (interface->process.option_window.state == nvtop_option_state_hidden) {
+      interface->process.filter[0] = '\0';
+      interface->process.filter_position = (struct text_entry_position){0};
+    }
     interface->process.option_window.state = nvtop_option_state_hidden;
+    break;
+  case KEY_F(5):
+  case 12: // Ctrl+L
+    update_window_size_to_terminal_size(interface);
+    break;
+  case '0':
+  case '1':
+  case '2':
+  case '3':
+  case '4':
+  case '5':
+  case '6':
+  case '7':
+  case '8':
+  case '9':
+    if (interface->process.option_window.state == nvtop_option_state_kill) {
+      unsigned int val = keyId - '0';
+      if (interface->process.option_window.last_key_was_number) {
+        unsigned int new_val = interface->process.option_window.input_number * 10 + val;
+        if (new_val <= nvtop_num_signals) {
+          interface->process.option_window.input_number = new_val;
+          interface->process.option_window.selected_row = new_val;
+        } else {
+          interface->process.option_window.input_number = val;
+          interface->process.option_window.selected_row = val;
+        }
+      } else {
+        interface->process.option_window.input_number = val;
+        interface->process.option_window.selected_row = val;
+      }
+    }
     break;
   default:
     break;
   }
+  interface->process.option_window.last_key_was_number = (keyId >= '0' && keyId <= '9');
 }
 
 bool interface_freeze_processes(struct nvtop_interface *interface) {
@@ -1974,11 +2977,42 @@ void interface_check_monitored_gpu_change(struct nvtop_interface **interface, un
     nvtop_interface_option options_copy = (*interface)->options;
     options_copy.has_monitored_set_changed = false;
     memset(&(*interface)->options, 0, sizeof(options_copy));
+    // Reset NVLink probe cache when monitored device set changes — the user
+    // may have switched from an NVLink GPU to a non-NVLink one (or vice versa).
+    // The cache will be repopulated on the next refresh cycle.
+    any_device_has_nvlink = false;
+    any_device_has_nvlink_active = false;
+    // Reset fan field to default width — it may have been compacted to 8 for
+    // NVLink-active layout. Without this, initialize_curses() below would
+    // allocate fan_speed windows at stale width 8.
+    sizeof_device_field[device_fan_speed] = 11;
     *num_monitored_gpus =
         interface_check_and_fix_monitored_gpus(allDevCount, monitoredGpus, nonMonitoredGpus, &options_copy);
+    // Probe the newly monitored devices before the windows are allocated: the main loop
+    // probes before this call, on the previous monitored set, so a device brought back
+    // would only be accounted for after the layout was built without it.
+    // Reset the probes first so they get probed fresh, so that the any_device_has_*
+    // flags are correct when initialize_curses() calls initialize_all_windows() for
+    // layout decisions: the ECC and memory temperature probes only ever set their flag,
+    // which would keep room reserved for a device that is no longer monitored.
+    any_device_has_ecc = false;
+    any_device_has_mem_temp = false;
+    {
+      struct gpu_info *g;
+      list_for_each_entry(g, monitoredGpus, list) nvtop_reset_nvlink_cache(g);
+    }
+    nvtop_probe_nvlink_list(monitoredGpus);
+    nvtop_probe_ecc_list(monitoredGpus);
+    nvtop_probe_mem_temp_list(monitoredGpus);
+    // The applied process filter is not an option: carry it into the new interface.
+    char filter[sizeof((*interface)->process.filter)];
+    memcpy(filter, (*interface)->process.filter, sizeof(filter));
+    struct text_entry_position filter_position = (*interface)->process.filter_position;
     clean_ncurses(*interface);
     *interface =
         initialize_curses(allDevCount, *num_monitored_gpus, interface_largest_gpu_name(monitoredGpus), options_copy);
+    memcpy((*interface)->process.filter, filter, sizeof(filter));
+    (*interface)->process.filter_position = filter_position;
     timeout(interface_update_interval(*interface));
   }
 }
@@ -1999,7 +3033,8 @@ bool show_information_messages(unsigned num_messages, const char **messages) {
     initscr();
     clear();
     refresh();
-    initialize_colors();
+    static const unsigned char default_plot_colors[MAX_LINES_PER_PLOT] = {1, 3, 2, 4};
+    initialize_colors(default_plot_colors);
     cbreak();
     noecho();
     keypad(stdscr, TRUE);
@@ -2056,17 +3091,142 @@ bool show_information_messages(unsigned num_messages, const char **messages) {
   return dontShowAgainOption;
 }
 
-void print_snapshot(struct list_head *devices, bool use_fahrenheit_option) {
-  gpuinfo_populate_static_infos(devices);
-  gpuinfo_refresh_dynamic_info(devices);
+/*
+ * The extracted temperatures are in degrees Celsius: convert them to the unit
+ * the user asked for.
+ */
+static unsigned snapshot_temperature(unsigned int celsius, bool use_fahrenheit) {
+  return use_fahrenheit ? celsius_to_fahrenheit(celsius) : celsius;
+}
+
+/*
+ * Number of bytes of the well formed UTF-8 sequence at the start of string, or
+ * 0 when the bytes there are not one.
+ *
+ * The bytes are decoded the way RFC 3629 describes them, and the result is then
+ * checked to be a Unicode scalar value: an overlong encoding (the same
+ * character written with more bytes than needed), a UTF-16 surrogate half or a
+ * value above U+10FFFF is rejected. JSON requires well formed UTF-8 and strict
+ * readers (CPython, Go, JavaScript) reject those, so being strict here is what
+ * keeps the snapshot parseable.
+ */
+static size_t utf8_sequence_length(const unsigned char *string) {
+  const unsigned char first = string[0];
+
+  if (first < 0x80)
+    return 1; // ASCII
+
+  // The number of leading one bits gives the length, and with it the smallest
+  // character that length may encode: 2 bytes start at U+0080 (0x80), 3 bytes
+  // at U+0800, 4 bytes at U+10000. Anything below that would be overlong.
+  size_t length;
+  unsigned int smallest;
+  if ((first & 0xE0) == 0xC0) {
+    length = 2; // 110xxxxx
+    smallest = 0x80;
+  } else if ((first & 0xF0) == 0xE0) {
+    length = 3; // 1110xxxx
+    smallest = 0x800;
+  } else if ((first & 0xF8) == 0xF0) {
+    length = 4; // 11110xxx
+    smallest = 0x10000;
+  } else {
+    // 0xxxxxxx and 10xxxxxx are handled above, the remaining lead bytes
+    // (0xF8 to 0xFF, 11111xxx) do not occur in UTF-8
+    return 0;
+  }
+
+  // Gather the six payload bits carried by each continuation byte, the lead
+  // byte contributing the 7, 5, 4 or 3 bits that are left after its prefix
+  unsigned int codepoint = first & (0x7F >> length);
+  for (size_t i = 1; i < length; ++i) {
+    const unsigned char continuation = string[i];
+    if ((continuation & 0xC0) != 0x80)
+      return 0; // Not a 10xxxxxx byte, or the end of the string
+    codepoint = (codepoint << 6) | (continuation & 0x3F);
+  }
+
+  if (codepoint < smallest)
+    return 0; // Overlong encoding
+  if (codepoint > 0x10FFFF)
+    return 0; // Outside the Unicode codespace
+  if (codepoint >= 0xD800 && codepoint <= 0xDFFF)
+    return 0; // UTF-16 surrogate half, not a character
+  return length;
+}
+
+/*
+ * A process command line comes from /proc and can contain any byte. JSON
+ * strings can contain neither raw control characters nor invalid UTF-8:
+ * escape the former and replace the bytes that are not part of a valid
+ * sequence, so the document stays parseable by strict readers.
+ */
+void print_json_string(FILE *output, const char *string) {
+  const unsigned char *cursor = (const unsigned char *)string;
+  fputc('"', output);
+  while (*cursor) {
+    switch (*cursor) {
+    case '"':
+      fputs("\\\"", output);
+      ++cursor;
+      continue;
+    case '\\':
+      fputs("\\\\", output);
+      ++cursor;
+      continue;
+    case '\b':
+      fputs("\\b", output);
+      ++cursor;
+      continue;
+    case '\f':
+      fputs("\\f", output);
+      ++cursor;
+      continue;
+    case '\n':
+      fputs("\\n", output);
+      ++cursor;
+      continue;
+    case '\r':
+      fputs("\\r", output);
+      ++cursor;
+      continue;
+    case '\t':
+      fputs("\\t", output);
+      ++cursor;
+      continue;
+    default:
+      break;
+    }
+    if (*cursor < 0x20 || *cursor == 0x7F) {
+      fprintf(output, "\\u%04x", *cursor);
+      ++cursor;
+      continue;
+    }
+    size_t length = utf8_sequence_length(cursor);
+    if (length == 0) {
+      fputs("\\ufffd", output);
+      ++cursor;
+      continue;
+    }
+    fwrite(cursor, 1, length, output);
+    cursor += length;
+  }
+  fputc('"', output);
+}
+
+void print_snapshot(FILE *output, struct list_head *devices, bool use_fahrenheit_option, bool hide_processes_option,
+                    const nvtop_interface_option *process_filter_options) {
   struct gpu_info *device;
 
-  printf("[\n");
+  fprintf(output, "[\n");
   list_for_each_entry(device, devices, list) {
     const char *indent_level_two = "  ";
     const char *indent_level_four = "   ";
+    const char *indent_level_six = "     ";
+    const char *indent_level_eight = "       ";
 
     const char *device_name_field = "device_name";
+    const char *device_architecture_field = "device_architecture";
     const char *gpu_clock_field = "gpu_clock";
     const char *mem_clock_field = "mem_clock";
     const char *temp_field = "temp";
@@ -2074,74 +3234,480 @@ void print_snapshot(struct list_head *devices, bool use_fahrenheit_option) {
     const char *power_field = "power_draw";
     const char *gpu_util_field = "gpu_util";
     const char *mem_util_field = "mem_util";
+    const char *mem_total_field = "mem_total";
+    const char *mem_used_field = "mem_used";
+    const char *mem_free_field = "mem_free";
+#if defined(__APPLE__)
+    const char *apple_slot_field = "apple_slot";
+    const char *mpx_die_index_field = "mpx_die_index";
+#endif
 
-    printf("%s{\n", indent_level_two);
+    fprintf(output, "%s{\n", indent_level_two);
 
     // Device Name
-    if (GPUINFO_STATIC_FIELD_VALID(&device->static_info, device_name))
-      printf("%s\"%s\": \"%s\",\n", indent_level_four, device_name_field, device->static_info.device_name);
+    fprintf(output, "%s\"%s\": ", indent_level_four, device_name_field);
+    if (GPUINFO_STATIC_FIELD_VALID(&device->static_info, device_name)) {
+      print_json_string(output, device->static_info.device_name);
+      fprintf(output, ",\n");
+    } else {
+      fprintf(output, "null,\n");
+    }
+
+    // Device Architecture
+    fprintf(output, "%s\"%s\": ", indent_level_four, device_architecture_field);
+    if (GPUINFO_STATIC_FIELD_VALID(&device->static_info, device_architecture)) {
+      print_json_string(output, device->static_info.device_architecture);
+      fprintf(output, ",\n");
+    } else {
+      fprintf(output, "null,\n");
+    }
+
+    // Memory Type
+    fprintf(output, "%s\"memory_type\": ", indent_level_four);
+    if (GPUINFO_STATIC_FIELD_VALID(&device->static_info, memory_type)) {
+      print_json_string(output, device->static_info.memory_type);
+      fprintf(output, ",\n");
+    } else {
+      fprintf(output, "null,\n");
+    }
+
+    // PCI address, unset for devices that are not on a PCI bus
+    if (device->pdev[0] != '\0')
+      fprintf(output, "%s\"pci\": \"%s\",\n", indent_level_four, device->pdev);
     else
-      printf("%s\"%s\": null,\n", indent_level_four, device_name_field);
+      fprintf(output, "%s\"pci\": null,\n", indent_level_four);
+    // SR-IOV identity, only on SR-IOV devices so the output is unchanged otherwise
+    if (device->sriov_vf) {
+      fprintf(output, "%s\"sriov_pf_pci\": \"%s\",\n", indent_level_four, device->sriov_pf_pdev);
+      fprintf(output, "%s\"sriov_vf\": %u,\n", indent_level_four, device->sriov_vf_index);
+    } else if (device->sriov_pf) {
+      fprintf(output, "%s\"sriov_pf\": true,\n", indent_level_four);
+    }
+
+    fprintf(output, "%s\"integrated_graphics\": %s,\n", indent_level_four,
+            device->static_info.integrated_graphics ? "true" : "false");
+    fprintf(output, "%s\"encode_decode_shared\": %s,\n", indent_level_four,
+            device->static_info.encode_decode_shared ? "true" : "false");
+
+    if (GPUINFO_STATIC_FIELD_VALID(&device->static_info, max_pcie_gen))
+      fprintf(output, "%s\"max_pcie_gen\": %u,\n", indent_level_four, device->static_info.max_pcie_gen);
+    else
+      fprintf(output, "%s\"max_pcie_gen\": null,\n", indent_level_four);
+
+    if (GPUINFO_STATIC_FIELD_VALID(&device->static_info, max_pcie_link_width))
+      fprintf(output, "%s\"max_pcie_link_width\": %u,\n", indent_level_four, device->static_info.max_pcie_link_width);
+    else
+      fprintf(output, "%s\"max_pcie_link_width\": null,\n", indent_level_four);
+
+    if (GPUINFO_STATIC_FIELD_VALID(&device->static_info, n_shared_cores))
+      fprintf(output, "%s\"n_shared_cores\": %u,\n", indent_level_four, device->static_info.n_shared_cores);
+    else
+      fprintf(output, "%s\"n_shared_cores\": null,\n", indent_level_four);
+
+    if (GPUINFO_STATIC_FIELD_VALID(&device->static_info, l2cache_size))
+      fprintf(output, "%s\"l2cache_size\": %u,\n", indent_level_four, device->static_info.l2cache_size);
+    else
+      fprintf(output, "%s\"l2cache_size\": null,\n", indent_level_four);
+
+    if (GPUINFO_STATIC_FIELD_VALID(&device->static_info, n_exec_engines))
+      fprintf(output, "%s\"n_exec_engines\": %u,\n", indent_level_four, device->static_info.n_exec_engines);
+    else
+      fprintf(output, "%s\"n_exec_engines\": null,\n", indent_level_four);
 
     // GPU Clock Speed
     if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, gpu_clock_speed))
-      printf("%s\"%s\": \"%uMHz\",\n", indent_level_four, gpu_clock_field, device->dynamic_info.gpu_clock_speed);
+      fprintf(output, "%s\"%s\": \"%uMHz\",\n", indent_level_four, gpu_clock_field,
+              device->dynamic_info.gpu_clock_speed);
     else
-      printf("%s\"%s\": null,\n", indent_level_four, gpu_clock_field);
+      fprintf(output, "%s\"%s\": null,\n", indent_level_four, gpu_clock_field);
+
+    // Maximum GPU Clock Speed
+    if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, gpu_clock_speed_max))
+      fprintf(output, "%s\"gpu_clock_max\": \"%uMHz\",\n", indent_level_four, device->dynamic_info.gpu_clock_speed_max);
+    else
+      fprintf(output, "%s\"gpu_clock_max\": null,\n", indent_level_four);
 
     // MEM Clock Speed
     if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, mem_clock_speed))
-      printf("%s\"%s\": \"%uMHz\",\n", indent_level_four, mem_clock_field, device->dynamic_info.mem_clock_speed);
+      fprintf(output, "%s\"%s\": \"%uMHz\",\n", indent_level_four, mem_clock_field,
+              device->dynamic_info.mem_clock_speed);
     else
-      printf("%s\"%s\": null,\n", indent_level_four, mem_clock_field);
+      fprintf(output, "%s\"%s\": null,\n", indent_level_four, mem_clock_field);
+
+    // Maximum MEM Clock Speed
+    if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, mem_clock_speed_max))
+      fprintf(output, "%s\"mem_clock_max\": \"%uMHz\",\n", indent_level_four, device->dynamic_info.mem_clock_speed_max);
+    else
+      fprintf(output, "%s\"mem_clock_max\": null,\n", indent_level_four);
+
+    // Vendor specific clock domains, keyed by the name the vendor gives them
+    unsigned extra_clock_count =
+        GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, extra_clocks) ? device->dynamic_info.extra_clock_count : 0;
+    for (unsigned i = 0; i < extra_clock_count; ++i) {
+      const struct gpuinfo_extra_clock *clock = &device->dynamic_info.extra_clocks[i];
+      fprintf(output, "%s\"%s_clock\": \"%uMHz\",\n", indent_level_four, clock->name, clock->speed);
+    }
 
     // GPU Temperature
     if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, gpu_temp)) {
-      unsigned int temp_convert;
-      if (!use_fahrenheit_option)
-        temp_convert = device->dynamic_info.gpu_temp;
-      else
-        temp_convert = (unsigned)(32 + nearbyint(device->dynamic_info.gpu_temp * 1.8));
-
-      printf("%s\"%s\": \"%u%s\",\n", indent_level_four, temp_field, temp_convert, use_fahrenheit_option ? "F" : "C");
+      fprintf(output, "%s\"%s\": \"%u%s\",\n", indent_level_four, temp_field,
+              snapshot_temperature(device->dynamic_info.gpu_temp, use_fahrenheit_option),
+              use_fahrenheit_option ? "F" : "C");
     } else {
-      printf("%s\"%s\": null,\n", indent_level_four, temp_field);
+      fprintf(output, "%s\"%s\": null,\n", indent_level_four, temp_field);
     }
+
+    // Slowdown and shutdown thresholds
+    if (GPUINFO_STATIC_FIELD_VALID(&device->static_info, temperature_slowdown_threshold))
+      fprintf(output, "%s\"temp_slowdown_threshold\": \"%u%s\",\n", indent_level_four,
+              snapshot_temperature(device->static_info.temperature_slowdown_threshold, use_fahrenheit_option),
+              use_fahrenheit_option ? "F" : "C");
+    else
+      fprintf(output, "%s\"temp_slowdown_threshold\": null,\n", indent_level_four);
+
+    // Hotspot (hottest point of the die) temperature and its slowdown threshold
+    if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, gpu_hotspot_temp))
+      fprintf(output, "%s\"hotspot_temp\": \"%u%s\",\n", indent_level_four,
+              snapshot_temperature(device->dynamic_info.gpu_hotspot_temp, use_fahrenheit_option),
+              use_fahrenheit_option ? "F" : "C");
+    else
+      fprintf(output, "%s\"hotspot_temp\": null,\n", indent_level_four);
+
+    if (GPUINFO_STATIC_FIELD_VALID(&device->static_info, temperature_hotspot_slowdown_threshold))
+      fprintf(output, "%s\"temp_hotspot_slowdown_threshold\": \"%u%s\",\n", indent_level_four,
+              snapshot_temperature(device->static_info.temperature_hotspot_slowdown_threshold, use_fahrenheit_option),
+              use_fahrenheit_option ? "F" : "C");
+    else
+      fprintf(output, "%s\"temp_hotspot_slowdown_threshold\": null,\n", indent_level_four);
+
+    if (GPUINFO_STATIC_FIELD_VALID(&device->static_info, temperature_shutdown_threshold))
+      fprintf(output, "%s\"temp_shutdown_threshold\": \"%u%s\",\n", indent_level_four,
+              snapshot_temperature(device->static_info.temperature_shutdown_threshold, use_fahrenheit_option),
+              use_fahrenheit_option ? "F" : "C");
+    else
+      fprintf(output, "%s\"temp_shutdown_threshold\": null,\n", indent_level_four);
+
+    // Device memory temperature and its max operating threshold
+    if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, mem_temp))
+      fprintf(output, "%s\"mem_temp\": \"%u%s\",\n", indent_level_four,
+              snapshot_temperature(device->dynamic_info.mem_temp, use_fahrenheit_option),
+              use_fahrenheit_option ? "F" : "C");
+    else
+      fprintf(output, "%s\"mem_temp\": null,\n", indent_level_four);
+
+    if (GPUINFO_STATIC_FIELD_VALID(&device->static_info, temperature_mem_max_threshold))
+      fprintf(output, "%s\"temp_mem_max_threshold\": \"%u%s\",\n", indent_level_four,
+              snapshot_temperature(device->static_info.temperature_mem_max_threshold, use_fahrenheit_option),
+              use_fahrenheit_option ? "F" : "C");
+    else
+      fprintf(output, "%s\"temp_mem_max_threshold\": null,\n", indent_level_four);
 
     // Fan speed
     if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, fan_speed))
-      printf("%s\"%s\": \"%u%%\",\n", indent_level_four, fan_field,
-             device->dynamic_info.fan_speed > 100 ? 100 : device->dynamic_info.fan_speed);
+      fprintf(output, "%s\"%s\": \"%u%%\",\n", indent_level_four, fan_field,
+              device->dynamic_info.fan_speed > 100 ? 100 : device->dynamic_info.fan_speed);
     else if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, fan_rpm))
-      printf("%s\"%s\": \"%uRPM\",\n", indent_level_four, fan_field,
-             device->dynamic_info.fan_rpm > 9999 ? 9999 : device->dynamic_info.fan_rpm);
+      fprintf(output, "%s\"%s\": \"%uRPM\",\n", indent_level_four, fan_field,
+              device->dynamic_info.fan_rpm > 9999 ? 9999 : device->dynamic_info.fan_rpm);
     else if (device->static_info.integrated_graphics)
-      printf("%s\"%s\": \"CPU Fan\",\n", indent_level_four, fan_field);
+      fprintf(output, "%s\"%s\": \"System Fan\",\n", indent_level_four, fan_field);
     else
-      printf("%s\"%s\": null,\n", indent_level_four, fan_field);
+      fprintf(output, "%s\"%s\": null,\n", indent_level_four, fan_field);
 
-    // Power draw
-    if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, power_draw))
-      printf("%s\"%s\": \"%uW\",\n", indent_level_four, power_field, device->dynamic_info.power_draw / 1000);
+    // Fan RPM, on top of the percentage above
+    if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, fan_rpm))
+      fprintf(output, "%s\"fan_rpm\": \"%uRPM\",\n", indent_level_four, device->dynamic_info.fan_rpm);
     else
-      printf("%s\"%s\": null,\n", indent_level_four, power_field);
+      fprintf(output, "%s\"fan_rpm\": null,\n", indent_level_four);
+
+    // Power draw, in milliwatts as the backends report it
+    if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, power_draw))
+      fprintf(output, "%s\"%s\": \"%umW\",\n", indent_level_four, power_field, device->dynamic_info.power_draw);
+    else
+      fprintf(output, "%s\"%s\": null,\n", indent_level_four, power_field);
+
+    // Maximum power draw
+    if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, power_draw_max))
+      fprintf(output, "%s\"power_draw_max\": \"%umW\",\n", indent_level_four, device->dynamic_info.power_draw_max);
+    else
+      fprintf(output, "%s\"power_draw_max\": null,\n", indent_level_four);
+
+    // During runtime suspend, the readings that would wake the device up are null
+    fprintf(output, "%s\"suspended\": %s,\n", indent_level_four,
+            device->runtime_state == gpu_runtime_state_suspended ? "true" : "false");
+    fprintf(output, "%s\"suspending\": %s,\n", indent_level_four,
+            device->runtime_state == gpu_runtime_state_suspending ? "true" : "false");
 
     // GPU Utilization
     if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, gpu_util_rate))
-      printf("%s\"%s\": \"%u%%\",\n", indent_level_four, gpu_util_field, device->dynamic_info.gpu_util_rate);
+      fprintf(output, "%s\"%s\": \"%u%%\",\n", indent_level_four, gpu_util_field, device->dynamic_info.gpu_util_rate);
     else
-      printf("%s\"%s\": null,\n", indent_level_four, gpu_util_field);
+      fprintf(output, "%s\"%s\": null,\n", indent_level_four, gpu_util_field);
+    // Only on devices that measure it, so the output is unchanged otherwise
+    if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, gpu_util_busiest_engine_rate))
+      fprintf(output, "%s\"%s_busiest_engine\": \"%u%%\",\n", indent_level_four, gpu_util_field,
+              device->dynamic_info.gpu_util_busiest_engine_rate);
+
+    // The backend chooses which auxiliary engine classes this device exposes.
+    if (device->static_info.auxiliary_utilization == gpuinfo_auxiliary_utilization_hvx_hmx) {
+      fprintf(output, "%s\"hvx\": ", indent_level_four);
+      if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, hvx_util_rate))
+        fprintf(output, "\"%u%%\",\n", device->dynamic_info.hvx_util_rate);
+      else
+        fprintf(output, "null,\n");
+      fprintf(output, "%s\"hmx\": ", indent_level_four);
+      if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, hmx_util_rate))
+        fprintf(output, "\"%u%%\",\n", device->dynamic_info.hmx_util_rate);
+      else
+        fprintf(output, "null,\n");
+    } else if (device->static_info.encode_decode_shared) {
+      fprintf(output, "%s\"encode_decode\": ", indent_level_four);
+      if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, decoder_rate))
+        fprintf(output, "\"%u%%\",\n", device->dynamic_info.decoder_rate);
+      else
+        fprintf(output, "null,\n");
+      // Only on devices that measure it, so the output is unchanged otherwise
+      if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, decoder_busiest_engine_rate))
+        fprintf(output, "%s\"encode_decode_busiest_engine\": \"%u%%\",\n", indent_level_four,
+                device->dynamic_info.decoder_busiest_engine_rate);
+    } else {
+      fprintf(output, "%s\"encode\": ", indent_level_four);
+      if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, encoder_rate))
+        fprintf(output, "\"%u%%\",\n", device->dynamic_info.encoder_rate);
+      else
+        fprintf(output, "null,\n");
+      if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, encoder_busiest_engine_rate))
+        fprintf(output, "%s\"encode_busiest_engine\": \"%u%%\",\n", indent_level_four,
+                device->dynamic_info.encoder_busiest_engine_rate);
+      fprintf(output, "%s\"decode\": ", indent_level_four);
+      if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, decoder_rate))
+        fprintf(output, "\"%u%%\",\n", device->dynamic_info.decoder_rate);
+      else
+        fprintf(output, "null,\n");
+      if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, decoder_busiest_engine_rate))
+        fprintf(output, "%s\"decode_busiest_engine\": \"%u%%\",\n", indent_level_four,
+                device->dynamic_info.decoder_busiest_engine_rate);
+    }
 
     // Memory Utilization
     if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, mem_util_rate))
-      printf("%s\"%s\": \"%u%%\"\n", indent_level_four, mem_util_field, device->dynamic_info.mem_util_rate);
+      fprintf(output, "%s\"%s\": \"%u%%\",\n", indent_level_four, mem_util_field, device->dynamic_info.mem_util_rate);
     else
-      printf("%s\"%s\": null\n", indent_level_four, mem_util_field);
+      fprintf(output, "%s\"%s\": null,\n", indent_level_four, mem_util_field);
+    // Memory Total
+    if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, total_memory))
+      fprintf(output, "%s\"%s\": \"%llu\",\n", indent_level_four, mem_total_field, device->dynamic_info.total_memory);
+    else
+      fprintf(output, "%s\"%s\": null,\n", indent_level_four, mem_total_field);
+    // Memory Used
+    if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, used_memory))
+      fprintf(output, "%s\"%s\": \"%llu\",\n", indent_level_four, mem_used_field, device->dynamic_info.used_memory);
+    else
+      fprintf(output, "%s\"%s\": null,\n", indent_level_four, mem_used_field);
+    // Memory Available
+    if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, free_memory))
+      fprintf(output, "%s\"%s\": \"%llu\",\n", indent_level_four, mem_free_field, device->dynamic_info.free_memory);
+    else
+      fprintf(output, "%s\"%s\": null,\n", indent_level_four, mem_free_field);
+
+#if defined(__APPLE__)
+    // Apple chassis metadata. The PCI address is reported through the shared
+    // "pci" field above, so only the Apple-specific slot label lives here.
+    // For multi-die cards the two dies share the label; mpx_die_index tells
+    // them apart (parsed from the GD<nn> ACPI segment).
+    if (GPUINFO_STATIC_FIELD_VALID(&device->static_info, apple_slot)) {
+      fprintf(output, "%s\"%s\": ", indent_level_four, apple_slot_field);
+      print_json_string(output, device->static_info.apple_slot);
+      fprintf(output, ",\n");
+    } else {
+      fprintf(output, "%s\"%s\": null,\n", indent_level_four, apple_slot_field);
+    }
+    if (GPUINFO_STATIC_FIELD_VALID(&device->static_info, mpx_die_index))
+      fprintf(output, "%s\"%s\": %u,\n", indent_level_four, mpx_die_index_field, device->static_info.mpx_die_index);
+    else
+      fprintf(output, "%s\"%s\": null,\n", indent_level_four, mpx_die_index_field);
+#endif
+    // Keep system RAM counters distinct from GPU allocation accounting.
+    if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, system_total_memory))
+      fprintf(output, "%s\"system_total_memory\": \"%llu\",\n", indent_level_four,
+              device->dynamic_info.system_total_memory);
+    else
+      fprintf(output, "%s\"system_total_memory\": null,\n", indent_level_four);
+    if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, system_free_memory))
+      fprintf(output, "%s\"system_free_memory\": \"%llu\",\n", indent_level_four,
+              device->dynamic_info.system_free_memory);
+    else
+      fprintf(output, "%s\"system_free_memory\": null,\n", indent_level_four);
+
+    // PCIe link status
+    if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, pcie_link_gen))
+      fprintf(output, "%s\"pcie_link_gen\": %u,\n", indent_level_four, device->dynamic_info.pcie_link_gen);
+    else
+      fprintf(output, "%s\"pcie_link_gen\": null,\n", indent_level_four);
+
+    if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, pcie_link_width))
+      fprintf(output, "%s\"pcie_link_width\": %u,\n", indent_level_four, device->dynamic_info.pcie_link_width);
+    else
+      fprintf(output, "%s\"pcie_link_width\": null,\n", indent_level_four);
+
+    // PCIe throughput, in KiB/s
+    if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, pcie_rx))
+      fprintf(output, "%s\"pcie_rx\": \"%uKiB/s\",\n", indent_level_four, device->dynamic_info.pcie_rx);
+    else
+      fprintf(output, "%s\"pcie_rx\": null,\n", indent_level_four);
+
+    if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, pcie_tx))
+      fprintf(output, "%s\"pcie_tx\": \"%uKiB/s\",\n", indent_level_four, device->dynamic_info.pcie_tx);
+    else
+      fprintf(output, "%s\"pcie_tx\": null,\n", indent_level_four);
+
+    // Both directions together, only for the devices that do not report them apart, so the output is unchanged
+    // otherwise
+    if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, pcie_throughput))
+      fprintf(output, "%s\"pcie_throughput\": \"%uKiB/s\",\n", indent_level_four, device->dynamic_info.pcie_throughput);
+
+    // NVLink-C2C attachment, when the device uses one instead of a PCIe link
+    fprintf(output, "%s\"c2c_attachment\": %s,\n", indent_level_four,
+            device->static_info.c2c_attachment ? "true" : "false");
+    if (GPUINFO_STATIC_FIELD_VALID(&device->static_info, c2c_link_count))
+      fprintf(output, "%s\"c2c_link_count\": %u,\n", indent_level_four, device->static_info.c2c_link_count);
+    else
+      fprintf(output, "%s\"c2c_link_count\": null,\n", indent_level_four);
+
+    // Effective load rate
+    if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, effective_load_rate))
+      fprintf(output, "%s\"effective_load_rate\": \"%u%%\",\n", indent_level_four,
+              device->dynamic_info.effective_load_rate);
+    else
+      fprintf(output, "%s\"effective_load_rate\": null,\n", indent_level_four);
+
+    // ECC error counters
+    if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, ecc_corrected))
+      fprintf(output, "%s\"ecc_corrected\": \"%llu\",\n", indent_level_four, device->dynamic_info.ecc_corrected);
+    else
+      fprintf(output, "%s\"ecc_corrected\": null,\n", indent_level_four);
+
+    // Last field unless the process list follows
+    if (GPUINFO_DYNAMIC_FIELD_VALID(&device->dynamic_info, ecc_uncorrected))
+      fprintf(output, "%s\"ecc_uncorrected\": \"%llu\"", indent_level_four, device->dynamic_info.ecc_uncorrected);
+    else
+      fprintf(output, "%s\"ecc_uncorrected\": null", indent_level_four);
+
+    // Processes
+    if (hide_processes_option) {
+      // (Notice: no comma at the end as it's the last field here)
+      fprintf(output, "\n");
+    } else {
+      fprintf(output, ",\n%s\"processes\" : [\n", indent_level_four);
+      bool first_process = true;
+      for (unsigned i = 0; i < device->processes_count; ++i) {
+        struct gpu_process *proc = &device->processes[i];
+        if (!process_matches_options(proc, process_filter_options))
+          continue;
+        if (!first_process)
+          fprintf(output, ",\n");
+        first_process = false;
+        fprintf(output, "%s{\n", indent_level_six);
+
+        // PID
+        fprintf(output, "%s\"pid\": \"%d\",\n", indent_level_eight, proc->pid);
+
+        if (GPUINFO_PROCESS_FIELD_VALID(proc, cmdline) && proc->cmdline) {
+          fprintf(output, "%s\"cmdline\": ", indent_level_eight);
+          print_json_string(output, proc->cmdline);
+          fprintf(output, ",\n");
+        } else {
+          fprintf(output, "%s\"cmdline\": null,\n", indent_level_eight);
+        }
+
+        fprintf(output, "%s\"kind\": ", indent_level_eight);
+        if (proc->type != gpu_process_unknown) {
+          fprintf(output, "\"");
+          switch (proc->type) {
+          case gpu_process_graphical:
+            fprintf(output, "graphic");
+            break;
+          case gpu_process_compute:
+            fprintf(output, "compute");
+            break;
+          case gpu_process_graphical_compute:
+            fprintf(output, "graphic & compute");
+            break;
+          default:
+            fprintf(output, "N/A");
+            break;
+          }
+          fprintf(output, "\"");
+        } else {
+          fprintf(output, "null");
+        }
+        fprintf(output, ",\n");
+
+        // GPU memory usage
+        fprintf(output, "%s\"user\": ", indent_level_eight);
+        if (GPUINFO_PROCESS_FIELD_VALID(proc, user_name) && proc->user_name) {
+          print_json_string(output, proc->user_name);
+          fprintf(output, ",\n");
+        } else {
+          fprintf(output, "null,\n");
+        }
+
+        // GPU usage
+        fprintf(output, "%s\"gpu_usage\": ", indent_level_eight);
+        if (GPUINFO_PROCESS_FIELD_VALID(proc, gpu_usage))
+          fprintf(output, "\"%u%%\",\n", proc->gpu_usage);
+        else
+          fprintf(output, "null,\n");
+
+        // GPU memory usage
+        fprintf(output, "%s\"gpu_mem_bytes_alloc\": ", indent_level_eight);
+        if (GPUINFO_PROCESS_FIELD_VALID(proc, gpu_memory_usage))
+          fprintf(output, "\"%llu\",\n", proc->gpu_memory_usage);
+        else
+          fprintf(output, "null,\n");
+
+        // GPU memory usage
+        fprintf(output, "%s\"gpu_mem_usage\": ", indent_level_eight);
+        if (GPUINFO_PROCESS_FIELD_VALID(proc, gpu_memory_percentage))
+          fprintf(output, "\"%u%%\",\n", proc->gpu_memory_percentage);
+        else
+          fprintf(output, "null,\n");
+
+        // Encode usage
+        if (device->static_info.encode_decode_shared) {
+          // (Notice: no comma at the end as it's the last field here)
+          fprintf(output, "%s\"encode_decode\": ", indent_level_eight);
+          if (GPUINFO_PROCESS_FIELD_VALID(proc, decode_usage))
+            fprintf(output, "\"%u%%\"\n", proc->decode_usage);
+          else
+            fprintf(output, "null\n");
+        } else {
+          fprintf(output, "%s\"encode\": ", indent_level_eight);
+          if (GPUINFO_PROCESS_FIELD_VALID(proc, encode_usage))
+            fprintf(output, "\"%u%%\",\n", proc->encode_usage);
+          else
+            fprintf(output, "null,\n");
+          // (Notice: no comma at the end as it's the last field here)
+          fprintf(output, "%s\"decode\": ", indent_level_eight);
+          if (GPUINFO_PROCESS_FIELD_VALID(proc, decode_usage))
+            fprintf(output, "\"%u%%\"\n", proc->decode_usage);
+          else
+            fprintf(output, "null\n");
+        }
+
+        fprintf(output, "%s}", indent_level_six);
+      }
+      if (!first_process)
+        fprintf(output, "\n");
+      // (Notice: no comma at the end as it's the last field here)
+      fprintf(output, "%s]\n", indent_level_four);
+    }
 
     if (device->list.next == devices)
-      printf("%s}\n", indent_level_two);
+      fprintf(output, "%s}\n", indent_level_two);
     else
-      printf("%s},\n", indent_level_two);
+      fprintf(output, "%s},\n", indent_level_two);
   }
-  printf("]\n");
+  fprintf(output, "]\n");
+  fflush(output);
 }

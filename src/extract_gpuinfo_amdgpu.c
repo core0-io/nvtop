@@ -24,6 +24,7 @@
 
 #include "nvtop/common.h"
 #include "nvtop/device_discovery.h"
+#include "nvtop/extract_gpuinfo_amdgpu_metrics.h"
 #include "nvtop/extract_gpuinfo_common.h"
 #include "nvtop/extract_processinfo_fdinfo.h"
 #include "nvtop/time.h"
@@ -36,6 +37,7 @@
 #include <inttypes.h>
 #include <libdrm/amdgpu.h>
 #include <libdrm/amdgpu_drm.h>
+#include <limits.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -44,6 +46,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/sysmacros.h>
 #include <sys/types.h>
 #include <unistd.h>
 #include <uthash.h>
@@ -116,15 +119,37 @@ struct gpu_info_amdgpu {
 
   drmVersionPtr drmVersion;
   int fd;
+  // DRM render node minor. DRM allocates all card/render minors from one global namespace
+  // (render minors occupy a range disjoint from card minors), so the render minor uniquely
+  // identifies the GPU and matches the KFD node's drm_render_minor even with multiple GPUs.
+  int render_minor;
   amdgpu_device_handle amdgpu_device;
 
   // We poll the fan frequently enough and want to avoid the open/close overhead of the sysfs file
-  FILE *fanSpeedFILE; // FILE* for this device current fan speed
-  FILE *PCIeBW;       // FILE* for this device PCIe bandwidth over one second
-  FILE *powerCap;     // FILE* for this device power cap
+  FILE *fanSpeedFILE;   // FILE* for this device current fan speed
+  FILE *fanRPMFILE;     // FILE* for this device current fan speed in RPM, unless fanSpeedFILE reads it
+  bool fanSpeedIsRPM;   // fanSpeedFILE reads the fan speed in RPM
+  int fanHwmonFD;       // The hwmon directory, to choose the fan sensor again; -1 once chosen
+  FILE *tempSensorFILE;    // FILE* for the hwmon edge temperature, fallback of the GPU_TEMP ioctl
+  FILE *hotspotTempFILE;   // FILE* for the hwmon hotspot ("junction") temperature
+  FILE *memTempFILE;       // FILE* for the hwmon device memory temperature
+  unsigned edgeTempSensor; // N of the hwmon tempN_* edge sensor, 0 if there is none
+  unsigned hotspotTempSensor; // N of the hwmon tempN_* "junction" sensor, 0 if there is none
+  unsigned memTempSensor;  // N of the hwmon tempN_* "mem" sensor, 0 if there is none
+  FILE *PCIeBW;         // FILE* for this device PCIe bandwidth over one second
+  int gpuMetricsFD;     // The power management firmware metrics, -1 if unavailable
+  FILE *vcnBusyFILE;    // The video engine utilization, in %
+  FILE *powerCap;       // FILE* for this device power cap
+  FILE *powerCapDefault;
 
   nvtop_device *amdgpuDevice; // The AMDGPU driver device
   nvtop_device *hwmonDevice;  // The AMDGPU driver hwmon device
+
+  // KFD topology node belonging to this GPU. The GPU id is the key used by the
+  // per-process /sys/class/kfd/kfd/proc/<pid>/stats_<gpu_id> directory; it is
+  // not the topology node directory index.
+  unsigned int kfd_gpu_id;
+  unsigned int kfd_cu_count;
 
   struct amdgpu_process_info_cache *last_update_process_cache, *current_update_process_cache; // Cached processes info
 
@@ -155,6 +180,14 @@ struct gpu_vendor gpu_vendor_amdgpu = {
 };
 
 static int readAttributeFromDevice(nvtop_device *dev, const char *sysAttr, const char *format, ...);
+
+// SMU13.0.6 only implements AMDGPU_PP_SENSOR_HOTSPOT_TEMP and AMDGPU_PP_SENSOR_MEM_TEMP
+// temperature queries. Its useful GPU temperature is exposed as hwmon "junction" instead.
+// Resolve the hwmon input attribute to fall back to when the GPU_TEMP ioctl is unavailable.
+// Only SOC15 dGPUs (Vega and later) and MI300A expose the hotspot ("junction") and memory
+// ("mem") sensors; MI300A has no edge sensor
+static unsigned findHwmonTempSensor(nvtop_device *hwmon_device, const char *label);
+static FILE *openHwmonTempInput(int hwmonFD, unsigned sensor);
 
 __attribute__((constructor)) static void init_extract_gpuinfo_amdgpu(void) { register_gpu_vendor(&gpu_vendor_amdgpu); }
 
@@ -237,10 +270,26 @@ static void gpuinfo_amdgpu_shutdown(void) {
     struct gpu_info_amdgpu *gpu_info = &gpu_infos[i];
     if (gpu_info->fanSpeedFILE)
       fclose(gpu_info->fanSpeedFILE);
+    if (gpu_info->fanRPMFILE)
+      fclose(gpu_info->fanRPMFILE);
+    if (gpu_info->fanHwmonFD >= 0)
+      close(gpu_info->fanHwmonFD);
+    if (gpu_info->tempSensorFILE)
+      fclose(gpu_info->tempSensorFILE);
+    if (gpu_info->hotspotTempFILE)
+      fclose(gpu_info->hotspotTempFILE);
+    if (gpu_info->memTempFILE)
+      fclose(gpu_info->memTempFILE);
     if (gpu_info->PCIeBW)
       fclose(gpu_info->PCIeBW);
+    if (gpu_info->gpuMetricsFD >= 0)
+      close(gpu_info->gpuMetricsFD);
+    if (gpu_info->vcnBusyFILE)
+      fclose(gpu_info->vcnBusyFILE);
     if (gpu_info->powerCap)
       fclose(gpu_info->powerCap);
+    if (gpu_info->powerCapDefault)
+      fclose(gpu_info->powerCapDefault);
     nvtop_device_unref(gpu_info->amdgpuDevice);
     nvtop_device_unref(gpu_info->hwmonDevice);
     _drmFreeVersion(gpu_info->drmVersion);
@@ -316,6 +365,72 @@ static void authenticate_drm(int fd) {
   fprintf(stderr, "Failed to authenticate to DRM; XCB authentication unimplemented\n");
 }
 
+// Reads an unsigned value from a sysfs file, 0 or the negated errno
+static int readUnsignedAt(int dirFD, const char *name, unsigned *value) {
+  int fd = openat(dirFD, name, O_RDONLY);
+  if (fd < 0)
+    return -errno;
+  char buf[32];
+  ssize_t nread = read(fd, buf, sizeof(buf) - 1);
+  int err = nread < 0 ? -errno : 0;
+  close(fd);
+  if (err)
+    return err;
+  buf[nread] = '\0';
+  return sscanf(buf, "%u", value) == 1 ? 0 : -EINVAL;
+}
+
+// Since Linux 6.13, the driver refuses to read the fan while the GPU is runtime suspended (EPERM) or resets (EBUSY):
+// earlier kernels wake the GPU to read it
+static bool isTemporaryReadError(int err) { return err == -EPERM || err == -EBUSY || err == -EAGAIN; }
+
+// Chooses the source of the fan percentage: the speed the fan spins at, its RPM over the maximum one, when the driver
+// reports it, else the PWM duty cycle the fan is driven with. Also opens the file of the RPM, which the interface
+// shows when the percentage is unknown. pwm1_enable and fan1_enable give the fan control mode, not whether these are
+// reported: the driver hides the attributes it cannot report. Returns false when a source could not be read for now,
+// to choose again later rather than settle on the duty cycle.
+static bool chooseFanSensor(struct gpu_info_amdgpu *gpu_info, int hwmonFD) {
+  static const struct {
+    const char *speed, *max;
+  } fanSensors[] = {{"fan1_input", "fan1_max"}, {"pwm1", "pwm1_max"}};
+  bool chosen = true;
+  for (size_t i = 0; i < sizeof(fanSensors) / sizeof(*fanSensors) && !gpu_info->fanSpeedFILE; ++i) {
+    unsigned maxSpeedVal, speed;
+    int err = readUnsignedAt(hwmonFD, fanSensors[i].max, &maxSpeedVal);
+    if (!err && maxSpeedVal == 0)
+      continue;
+    if (!err)
+      err = readUnsignedAt(hwmonFD, fanSensors[i].speed, &speed);
+    if (isTemporaryReadError(err)) {
+      chosen = false;
+      break;
+    }
+    if (err)
+      continue;
+    int fanSpeedFD = openat(hwmonFD, fanSensors[i].speed, O_RDONLY);
+    gpu_info->fanSpeedFILE = fanSpeedFD >= 0 ? fdopen(fanSpeedFD, "r") : NULL;
+    if (!gpu_info->fanSpeedFILE) {
+      if (fanSpeedFD >= 0)
+        close(fanSpeedFD);
+      continue;
+    }
+    gpu_info->maxFanValue = maxSpeedVal;
+    gpu_info->fanSpeedIsRPM = !strcmp(fanSensors[i].speed, "fan1_input");
+  }
+  if (gpu_info->fanSpeedIsRPM && gpu_info->fanRPMFILE) {
+    fclose(gpu_info->fanRPMFILE); // Read once, through fanSpeedFILE
+    gpu_info->fanRPMFILE = NULL;
+  } else if (!gpu_info->fanSpeedIsRPM && !gpu_info->fanRPMFILE) {
+    int fanRPMFD = openat(hwmonFD, "fan1_input", O_RDONLY);
+    if (fanRPMFD >= 0) {
+      gpu_info->fanRPMFILE = fdopen(fanRPMFD, "r");
+      if (!gpu_info->fanRPMFILE)
+        close(fanRPMFD);
+    }
+  }
+  return chosen;
+}
+
 static void initDeviceSysfsPaths(struct gpu_info_amdgpu *gpu_info) {
   // Open the device sys folder to gather information not available through the DRM driver
   char devicePath[22 + PDEV_LEN];
@@ -323,6 +438,7 @@ static void initDeviceSysfsPaths(struct gpu_info_amdgpu *gpu_info) {
   nvtop_device_new_from_syspath(&gpu_info->amdgpuDevice, devicePath);
   assert(gpu_info->amdgpuDevice != NULL);
 
+  gpu_info->fanHwmonFD = -1;
   gpu_info->hwmonDevice = nvtop_device_get_hwmon(gpu_info->amdgpuDevice);
   if (gpu_info->hwmonDevice) {
     // Open the device hwmon folder (Fan speed are available there)
@@ -330,42 +446,42 @@ static void initDeviceSysfsPaths(struct gpu_info_amdgpu *gpu_info) {
     nvtop_device_get_syspath(gpu_info->hwmonDevice, &hwmonPath);
     int hwmonFD = open(hwmonPath, O_RDONLY);
 
-    // Look for which fan to use (PWM or RPM)
     gpu_info->fanSpeedFILE = NULL;
-    unsigned pwmIsEnabled;
-    int NreadPatterns = readAttributeFromDevice(gpu_info->hwmonDevice, "pwm1_enable", "%u", &pwmIsEnabled);
-    bool usePWMSensor = NreadPatterns == 1 && pwmIsEnabled > 0;
-
-    bool useRPMSensor = false;
-    if (!usePWMSensor) {
-      unsigned rpmIsEnabled;
-      NreadPatterns = readAttributeFromDevice(gpu_info->hwmonDevice, "fan1_enable", "%u", &rpmIsEnabled);
-      useRPMSensor = NreadPatterns && rpmIsEnabled > 0;
-    }
-    // Either RPM or PWM or neither
-    assert((useRPMSensor ^ usePWMSensor) || (!useRPMSensor && !usePWMSensor));
-    if (usePWMSensor || useRPMSensor) {
-      char *maxFanSpeedFile = usePWMSensor ? "pwm1_max" : "fan1_max";
-      char *fanSensorFile = usePWMSensor ? "pwm1" : "fan1_input";
-      unsigned maxSpeedVal;
-      NreadPatterns = readAttributeFromDevice(gpu_info->hwmonDevice, maxFanSpeedFile, "%u", &maxSpeedVal);
-      if (NreadPatterns == 1) {
-        gpu_info->maxFanValue = maxSpeedVal;
-        // Open the fan file for dynamic info gathering
-        int fanSpeedFD = openat(hwmonFD, fanSensorFile, O_RDONLY);
-        if (fanSpeedFD >= 0) {
-          gpu_info->fanSpeedFILE = fdopen(fanSpeedFD, "r");
-          if (!gpu_info->fanSpeedFILE)
-            close(fanSpeedFD);
-        }
-      }
-    }
+    gpu_info->fanRPMFILE = NULL;
+    gpu_info->fanSpeedIsRPM = false;
+    gpu_info->fanHwmonFD = -1;
+    if (!chooseFanSensor(gpu_info, hwmonFD))
+      gpu_info->fanHwmonFD = dup(hwmonFD);
     // Open the power cap file for dynamic info gathering
     gpu_info->powerCap = NULL;
     int powerCapFD = openat(hwmonFD, "power1_cap", O_RDONLY);
-    if (powerCapFD) {
+    if (powerCapFD >= 0) {
       gpu_info->powerCap = fdopen(powerCapFD, "r");
+      if (!gpu_info->powerCap)
+        close(powerCapFD);
     }
+
+    gpu_info->powerCapDefault = NULL;
+    int powerCapDefaultFD = openat(hwmonFD, "power1_cap_default", O_RDONLY);
+    if (powerCapDefaultFD >= 0) {
+      gpu_info->powerCapDefault = fdopen(powerCapDefaultFD, "r");
+      if (!gpu_info->powerCapDefault)
+        close(powerCapDefaultFD);
+    }
+
+    // Open the hwmon edge temperature used when the GPU_TEMP ioctl (which reads the same
+    // sensor) is unavailable, and the hotspot and memory temperatures, which have no ioctl.
+    // Older hwmon implementations have no labels: their temp1 is the edge sensor.
+    gpu_info->edgeTempSensor = findHwmonTempSensor(gpu_info->hwmonDevice, "edge");
+    gpu_info->hotspotTempSensor = findHwmonTempSensor(gpu_info->hwmonDevice, "junction");
+    if (!gpu_info->edgeTempSensor && !gpu_info->hotspotTempSensor)
+      gpu_info->edgeTempSensor = 1;
+    gpu_info->tempSensorFILE =
+        gpu_info->edgeTempSensor ? openHwmonTempInput(hwmonFD, gpu_info->edgeTempSensor) : NULL;
+    gpu_info->hotspotTempFILE =
+        gpu_info->hotspotTempSensor ? openHwmonTempInput(hwmonFD, gpu_info->hotspotTempSensor) : NULL;
+    gpu_info->memTempSensor = findHwmonTempSensor(gpu_info->hwmonDevice, "mem");
+    gpu_info->memTempFILE = gpu_info->memTempSensor ? openHwmonTempInput(hwmonFD, gpu_info->memTempSensor) : NULL;
     close(hwmonFD);
   }
 
@@ -373,8 +489,18 @@ static void initDeviceSysfsPaths(struct gpu_info_amdgpu *gpu_info) {
   // Open the PCIe bandwidth file for dynamic info gathering
   gpu_info->PCIeBW = NULL;
   int pcieBWFD = openat(sysfsFD, "pcie_bw", O_RDONLY);
-  if (pcieBWFD) {
+  if (pcieBWFD >= 0) {
     gpu_info->PCIeBW = fdopen(pcieBWFD, "r");
+    if (!gpu_info->PCIeBW)
+      close(pcieBWFD);
+  }
+  gpu_info->gpuMetricsFD = openat(sysfsFD, "gpu_metrics", O_RDONLY);
+  gpu_info->vcnBusyFILE = NULL;
+  int vcnBusyFD = openat(sysfsFD, "vcn_busy_percent", O_RDONLY);
+  if (vcnBusyFD >= 0) {
+    gpu_info->vcnBusyFILE = fdopen(vcnBusyFD, "r");
+    if (!gpu_info->vcnBusyFILE)
+      close(vcnBusyFD);
   }
 
   close(sysfsFD);
@@ -407,10 +533,12 @@ static bool gpuinfo_amdgpu_get_device_handles(struct list_head *devices, unsigne
       continue;
 
     int fd = -1;
+    bool is_render_node = false;
 
     // Try render node first
     if (1 << DRM_NODE_RENDER & devs[i]->available_nodes) {
       fd = open(devs[i]->nodes[DRM_NODE_RENDER], O_RDWR);
+      is_render_node = fd >= 0;
     }
     if (fd < 0) {
       // Fallback to primary node (control nodes are unused according to the DRM documentation)
@@ -429,10 +557,9 @@ static bool gpuinfo_amdgpu_get_device_handles(struct list_head *devices, unsigne
       continue;
     }
 
-    bool is_radeon = false; // TODO: !strcmp(ver->name, "radeon");
     bool is_amdgpu = !strcmp(ver->name, "amdgpu");
 
-    if (!is_amdgpu && !is_radeon) {
+    if (!is_amdgpu) {
       _drmFreeVersion(ver);
       close(fd);
       continue;
@@ -440,24 +567,23 @@ static bool gpuinfo_amdgpu_get_device_handles(struct list_head *devices, unsigne
 
     authenticate_drm(fd);
 
-    if (is_amdgpu) {
-      if (!libdrm_amdgpu_handle || !_amdgpu_device_initialize) {
-        _drmFreeVersion(ver);
-        close(fd);
-        continue;
-      }
-
-      uint32_t drm_major, drm_minor;
-      last_libdrm_return_status =
-          _amdgpu_device_initialize(fd, &drm_major, &drm_minor, &gpu_infos[amdgpu_count].amdgpu_device);
-    } else {
-      // TODO: radeon suppport here
-      assert(false);
+    if (!libdrm_amdgpu_handle || !_amdgpu_device_initialize) {
+      _drmFreeVersion(ver);
+      close(fd);
+      continue;
     }
+
+    uint32_t drm_major, drm_minor;
+    last_libdrm_return_status =
+        _amdgpu_device_initialize(fd, &drm_major, &drm_minor, &gpu_infos[amdgpu_count].amdgpu_device);
 
     if (!last_libdrm_return_status) {
       gpu_infos[amdgpu_count].drmVersion = ver;
       gpu_infos[amdgpu_count].fd = fd;
+      struct stat st;
+      // KFD only exposes a render node minor, so only record ours if the render node was
+      // the one opened (the primary fallback has a different minor namespace).
+      gpu_infos[amdgpu_count].render_minor = is_render_node && fstat(fd, &st) == 0 ? (int)minor(st.st_rdev) : -1;
       gpu_infos[amdgpu_count].base.vendor = &gpu_vendor_amdgpu;
 
       snprintf(gpu_infos[amdgpu_count].base.pdev, PDEV_LEN - 1, "%04x:%02x:%02x.%d", devs[i]->businfo.pci->domain,
@@ -465,7 +591,8 @@ static bool gpuinfo_amdgpu_get_device_handles(struct list_head *devices, unsigne
       initDeviceSysfsPaths(&gpu_infos[amdgpu_count]);
       list_add_tail(&gpu_infos[amdgpu_count].base.list, devices);
       // Register a fdinfo callback for this GPU
-      processinfo_register_fdinfo_callback(parse_drm_fdinfo_amd, &gpu_infos[amdgpu_count].base);
+      processinfo_register_fdinfo_callback(parse_drm_fdinfo_amd, &gpu_infos[amdgpu_count].base,
+                                           devs[i]->nodes[is_render_node ? DRM_NODE_RENDER : DRM_NODE_PRIMARY]);
       amdgpu_count++;
     } else {
       _drmFreeVersion(ver);
@@ -505,6 +632,211 @@ static int readAttributeFromDevice(nvtop_device *dev, const char *sysAttr, const
   int nread = vsscanf(val, format, args);
   va_end(args);
   return nread;
+}
+
+// The kernel bounds the table to a page; v1.8 takes 3872 bytes
+#define AMDGPU_GPU_METRICS_MAX_SIZE 4096
+
+// Reads the gpu_metrics table, returns its size, 0 if it is unavailable
+static size_t amdgpuReadGpuMetrics(struct gpu_info_amdgpu *gpu_info,
+                                   unsigned char metrics[AMDGPU_GPU_METRICS_MAX_SIZE]) {
+  if (gpu_info->gpuMetricsFD < 0)
+    return 0;
+  ssize_t nread = pread(gpu_info->gpuMetricsFD, metrics, AMDGPU_GPU_METRICS_MAX_SIZE, 0);
+  return nread > 0 ? (size_t)nread : 0;
+}
+
+// Returns the N of the hwmon tempN_* sensor labelled `label`, or 0 if there is none.
+// The kernel currently numbers its sensors temp1 = edge, temp2 = junction, temp3 = mem
+// and hides the ones a GPU does not have, so match the label rather than the number.
+static unsigned findHwmonTempSensor(nvtop_device *hwmon_device, const char *label) {
+  for (unsigned sensor = 1; sensor <= 8; ++sensor) {
+    char label_attribute[16];
+    const char *value;
+    snprintf(label_attribute, sizeof(label_attribute), "temp%u_label", sensor);
+    if (nvtop_device_get_sysattr_value(hwmon_device, label_attribute, &value) >= 0 && strcmp(value, label) == 0)
+      return sensor;
+  }
+  return 0;
+}
+
+static FILE *openHwmonTempInput(int hwmonFD, unsigned sensor) {
+  char attribute[16];
+  snprintf(attribute, sizeof(attribute), "temp%u_input", sensor);
+  int fd = openat(hwmonFD, attribute, O_RDONLY);
+  if (fd < 0)
+    return NULL;
+  FILE *file = fdopen(fd, "r");
+  if (!file)
+    close(fd);
+  return file;
+}
+
+// Locate the KFD topology node directory (e.g. /sys/class/kfd/kfd/topology/nodes/1) that
+// belongs to the monitored GPU, matching it on the DRM render node minor which the KFD
+// topology exposes as "drm_render_minor". The render minor is unique across all DRM devices
+// (DRM hands out card and render minors from a single global pool), so this stays correct on
+// multi-GPU systems. Returns false if KFD is unavailable or no node matches.
+static bool gpuinfo_amdgpu_kfd_node_path(char *node_path, size_t node_path_size, int render_minor) {
+  static const char kfd_nodes_path[] = "/sys/class/kfd/kfd/topology/nodes";
+
+  if (render_minor <= 0)
+    return false;
+
+  DIR *nodes = opendir(kfd_nodes_path);
+  if (!nodes)
+    return false;
+
+  bool found = false;
+  struct dirent *entry;
+  while (!found && (entry = readdir(nodes))) {
+    if (entry->d_name[0] == '.')
+      continue;
+
+    char properties_path[PATH_MAX];
+    snprintf(properties_path, sizeof(properties_path), "%s/%s/properties", kfd_nodes_path, entry->d_name);
+
+    FILE *properties = fopen(properties_path, "r");
+    if (!properties)
+      continue;
+
+    int node_render_minor = -1;
+    char line[256];
+    while (fgets(line, sizeof(line), properties)) {
+      int value;
+      if (sscanf(line, "drm_render_minor %d", &value) == 1) {
+        node_render_minor = value;
+        break;
+      }
+    }
+    fclose(properties);
+
+    if (node_render_minor == render_minor) {
+      snprintf(node_path, node_path_size, "%s/%s", kfd_nodes_path, entry->d_name);
+      found = true;
+    }
+  }
+
+  closedir(nodes);
+  return found;
+}
+
+// Translate a KFD gfx_target_version (encoded MMMNNRR, e.g. 100300 is gfx10.3.0) into an
+// architecture name. The target values are the ones assigned by the kernel in
+// drivers/gpu/drm/amd/amdkfd/kfd_device.c. Returns NULL for unknown targets.
+static const char *amdgpu_architecture_from_gfx_target(unsigned int gfx_target) {
+  unsigned int major = gfx_target / 10000;
+  unsigned int minor = (gfx_target / 100) % 100;
+
+  switch (major) {
+  case 6:
+    return "GCN 1";
+  case 7:
+    return "GCN 2";
+  case 8:
+    // gfx80003 is shared by Fiji (GCN 3) and Polaris (GCN 4), the target cannot split them
+    return gfx_target == 80003 ? "GCN 3/4" : "GCN 3";
+  case 9:
+    switch (gfx_target) {
+    case 90008: // gfx908 Arcturus (MI100)
+      return "CDNA 1";
+    case 90010: // gfx90a Aldebaran (MI200)
+      return "CDNA 2";
+    case 90402: // gfx942 (MI300)
+      return "CDNA 3";
+    case 90500: // gfx950 (MI350)
+      return "CDNA 4";
+    default:
+      return "GCN 5 (Vega)";
+    }
+  case 10:
+    if (minor == 1)
+      return "RDNA";
+    if (minor == 3)
+      return "RDNA 2";
+    return NULL;
+  case 11:
+    return minor == 5 ? "RDNA 3.5" : "RDNA 3";
+  case 12:
+    return "RDNA 4";
+  default:
+    return NULL;
+  }
+}
+
+// Read gfx_target_version from a KFD topology node and translate it to an architecture name.
+// Returns NULL if the node is unreadable, the property is absent, or the target is unknown.
+static const char *gpuinfo_amdgpu_kfd_architecture(const char *node_path) {
+  char properties_path[PATH_MAX];
+  snprintf(properties_path, sizeof(properties_path), "%s/properties", node_path);
+
+  FILE *properties = fopen(properties_path, "r");
+  if (!properties)
+    return NULL;
+
+  unsigned int gfx_target = 0;
+  char line[256];
+  while (fgets(line, sizeof(line), properties)) {
+    if (sscanf(line, "gfx_target_version %u", &gfx_target) == 1)
+      break;
+  }
+  fclose(properties);
+
+  return amdgpu_architecture_from_gfx_target(gfx_target);
+}
+
+static bool readUnsignedFromFile(const char *path, unsigned int *value) {
+  FILE *file = fopen(path, "r");
+  if (!file)
+    return false;
+
+  unsigned int file_value;
+  bool success = fscanf(file, "%u", &file_value) == 1;
+  fclose(file);
+
+  if (success)
+    *value = file_value;
+  return success;
+}
+
+// Read the KFD gpu_id and compute unit count for a topology node. The per-process
+// stats directory is named after the gpu_id (not the topology node directory
+// index), and cu_occupancy is a number of compute units, so both are needed to
+// convert the KFD value into a percentage.
+static bool gpuinfo_amdgpu_kfd_usage_info(const char *node_path, unsigned int *gpu_id, unsigned int *cu_count) {
+  char gpu_id_path[PATH_MAX];
+  snprintf(gpu_id_path, sizeof(gpu_id_path), "%s/gpu_id", node_path);
+  if (!readUnsignedFromFile(gpu_id_path, gpu_id))
+    return false;
+
+  char properties_path[PATH_MAX];
+  snprintf(properties_path, sizeof(properties_path), "%s/properties", node_path);
+
+  FILE *properties = fopen(properties_path, "r");
+  if (!properties)
+    return false;
+
+  unsigned int simd_count = 0;
+  unsigned int simd_per_cu = 0;
+  char line[256];
+  while (fgets(line, sizeof(line), properties)) {
+    if (sscanf(line, "simd_count %u", &simd_count) == 1)
+      continue;
+    sscanf(line, "simd_per_cu %u", &simd_per_cu);
+  }
+  fclose(properties);
+
+  if (simd_count == 0 || simd_per_cu == 0)
+    return false;
+
+  *cu_count = simd_count / simd_per_cu;
+  return *cu_count > 0;
+}
+
+static bool gpuinfo_amdgpu_kfd_cu_occupancy(unsigned int gpu_id, pid_t pid, unsigned int *cu_occupancy) {
+  char path[PATH_MAX];
+  snprintf(path, sizeof(path), "/sys/class/kfd/kfd/proc/%d/stats_%u/cu_occupancy", (int)pid, gpu_id);
+  return readUnsignedFromFile(path, cu_occupancy);
 }
 
 static void gpuinfo_amdgpu_populate_static_info(struct gpu_info *_gpu_info) {
@@ -606,38 +938,81 @@ static void gpuinfo_amdgpu_populate_static_info(struct gpu_info *_gpu_info) {
     }
   }
 
+  // family_id cannot identify the architecture (it maps both RDNA 1 and RDNA 2 discrete
+  // GPUs to AMDGPU_FAMILY_NV, for example). Use the ISA target reported by the KFD topology
+  // instead, matching this GPU through its DRM render node minor.
+  char kfd_node_path[PATH_MAX];
+  if (gpuinfo_amdgpu_kfd_node_path(kfd_node_path, sizeof(kfd_node_path), gpu_info->render_minor)) {
+    const char *arch_name = gpuinfo_amdgpu_kfd_architecture(kfd_node_path);
+    if (arch_name) {
+      strncpy(static_info->device_architecture, arch_name, MAX_DEVICE_NAME - 1);
+      static_info->device_architecture[MAX_DEVICE_NAME - 1] = '\0';
+      SET_VALID(gpuinfo_device_architecture_valid, static_info->valid);
+    }
+
+    unsigned int gpu_id, cu_count;
+    if (gpuinfo_amdgpu_kfd_usage_info(kfd_node_path, &gpu_id, &cu_count)) {
+      gpu_info->kfd_gpu_id = gpu_id;
+      gpu_info->kfd_cu_count = cu_count;
+    }
+  }
+
   // Retrieve infos from sysfs.
 
   // 1) Fan
   // If multiple fans are present, use the first one. Some hardware do not wire
   // the sensor for the second fan, or use the same value as the first fan.
 
-  // Critical temparature
-  // temp1_* files should always be the GPU die in millidegrees Celsius
+  // Critical temperatures of the edge and hotspot sensors, and the emergency (shutdown)
+  // temperature of the edge sensor, or of the hotspot one without edge sensor, in
+  // millidegrees Celsius
+  static_info->mem_temp_sensor = false;
   if (gpu_info->hwmonDevice) {
+    char attribute[24];
     unsigned criticalTemp;
-    int NreadPatterns = readAttributeFromDevice(gpu_info->hwmonDevice, "temp1_crit", "%u", &criticalTemp);
-    if (NreadPatterns == 1) {
-      SET_GPUINFO_STATIC(static_info, temperature_slowdown_threshold, criticalTemp);
+    if (gpu_info->edgeTempSensor) {
+      snprintf(attribute, sizeof(attribute), "temp%u_crit", gpu_info->edgeTempSensor);
+      if (readAttributeFromDevice(gpu_info->hwmonDevice, attribute, "%u", &criticalTemp) == 1)
+        SET_GPUINFO_STATIC(static_info, temperature_slowdown_threshold, criticalTemp / 1000);
+    }
+    if (gpu_info->hotspotTempSensor) {
+      snprintf(attribute, sizeof(attribute), "temp%u_crit", gpu_info->hotspotTempSensor);
+      if (readAttributeFromDevice(gpu_info->hwmonDevice, attribute, "%u", &criticalTemp) == 1)
+        SET_GPUINFO_STATIC(static_info, temperature_hotspot_slowdown_threshold, criticalTemp / 1000);
     }
 
-    // Emergency/shutdown temparature
-    unsigned emergemcyTemp;
-    NreadPatterns = readAttributeFromDevice(gpu_info->hwmonDevice, "temp1_emergency", "%u", &emergemcyTemp);
-    if (NreadPatterns == 1) {
-      SET_GPUINFO_STATIC(static_info, temperature_shutdown_threshold, emergemcyTemp);
+    unsigned emergencyTemp;
+    snprintf(attribute, sizeof(attribute), "temp%u_emergency",
+             gpu_info->edgeTempSensor ? gpu_info->edgeTempSensor : gpu_info->hotspotTempSensor);
+    if (readAttributeFromDevice(gpu_info->hwmonDevice, attribute, "%u", &emergencyTemp) == 1)
+      SET_GPUINFO_STATIC(static_info, temperature_shutdown_threshold, emergencyTemp / 1000);
+
+    // The memory sensor is listed on every SOC15 dGPU but reading it fails when the
+    // firmware does not report it, so only a successful read counts as support
+    unsigned memTemp;
+    static_info->mem_temp_sensor = rewindAndReadPattern(gpu_info->memTempFILE, "%u", &memTemp) == 1;
+    if (static_info->mem_temp_sensor) {
+      snprintf(attribute, sizeof(attribute), "temp%u_crit", gpu_info->memTempSensor);
+      if (readAttributeFromDevice(gpu_info->hwmonDevice, attribute, "%u", &criticalTemp) == 1)
+        SET_GPUINFO_STATIC(static_info, temperature_mem_max_threshold, criticalTemp / 1000);
     }
   }
 
+  // An APU has no PCIe link of its own: the one of its internal bridge does not bound its RX and TX, the throughput of
+  // its memory, which the interface would plot as a share of the link
   nvtop_pcie_link max_link_characteristics;
-  int ret = nvtop_device_maximum_pcie_link(gpu_info->amdgpuDevice, &max_link_characteristics);
+  bool is_apu = info_query_success && (info.ids_flags & AMDGPU_IDS_FLAGS_FUSION);
+  int ret = is_apu ? -ENOENT : nvtop_device_maximum_pcie_link(gpu_info->amdgpuDevice, &max_link_characteristics);
   if (ret >= 0) {
     SET_GPUINFO_STATIC(static_info, max_pcie_link_width, max_link_characteristics.width);
     unsigned pcieGen = nvtop_pcie_gen_from_link_speed(max_link_characteristics.speed);
     SET_GPUINFO_STATIC(static_info, max_pcie_gen, pcieGen);
   }
 
-  // Mark integrated graphics
+  // Mark integrated graphics. APUs are deliberately not flagged as sharing
+  // their memory with the host: their memory is the VRAM carve-out, which Linux
+  // MemTotal excludes, plus the GTT, and the driver accounts for both itself
+  // (see the memory usage in the dynamic info).
   if (info_query_success && (info.ids_flags & AMDGPU_IDS_FLAGS_FUSION)) {
     static_info->integrated_graphics = true;
   }
@@ -711,10 +1086,15 @@ static void gpuinfo_amdgpu_refresh_dynamic_info(struct gpu_info *_gpu_info) {
   else
     last_libdrm_return_status = 1;
   if (!last_libdrm_return_status) {
-    // TODO: Determine if we want to include GTT (GPU accessible system memory)
-    SET_GPUINFO_DYNAMIC(dynamic_info, total_memory, memory_info.vram.total_heap_size);
-    SET_GPUINFO_DYNAMIC(dynamic_info, used_memory, memory_info.vram.heap_usage);
-    SET_GPUINFO_DYNAMIC(dynamic_info, free_memory, memory_info.vram.total_heap_size - dynamic_info->used_memory);
+    if (gpu_info->base.static_info.integrated_graphics) {
+      SET_GPUINFO_DYNAMIC(dynamic_info, total_memory, memory_info.vram.total_heap_size + memory_info.gtt.total_heap_size);
+      SET_GPUINFO_DYNAMIC(dynamic_info, used_memory, memory_info.vram.heap_usage + memory_info.gtt.heap_usage);
+      SET_GPUINFO_DYNAMIC(dynamic_info, free_memory, memory_info.vram.total_heap_size + memory_info.gtt.total_heap_size - dynamic_info->used_memory);
+    } else {
+      SET_GPUINFO_DYNAMIC(dynamic_info, total_memory, memory_info.vram.total_heap_size);
+      SET_GPUINFO_DYNAMIC(dynamic_info, used_memory, memory_info.vram.heap_usage);
+      SET_GPUINFO_DYNAMIC(dynamic_info, free_memory, memory_info.vram.total_heap_size - memory_info.vram.heap_usage);
+    }
     SET_GPUINFO_DYNAMIC(dynamic_info, mem_util_rate,
                         (dynamic_info->total_memory - dynamic_info->free_memory) * 100 / dynamic_info->total_memory);
   }
@@ -727,14 +1107,35 @@ static void gpuinfo_amdgpu_refresh_dynamic_info(struct gpu_info *_gpu_info) {
     last_libdrm_return_status = 1;
   if (!last_libdrm_return_status) {
     SET_GPUINFO_DYNAMIC(dynamic_info, gpu_temp, out32 / 1000);
+  } else if (rewindAndReadPattern(gpu_info->tempSensorFILE, "%u", &out32) == 1) {
+    SET_GPUINFO_DYNAMIC(dynamic_info, gpu_temp, out32 / 1000);
   }
 
+  // Hotspot temperature, only available through hwmon
+  if (rewindAndReadPattern(gpu_info->hotspotTempFILE, "%u", &out32) == 1)
+    SET_GPUINFO_DYNAMIC(dynamic_info, gpu_hotspot_temp, out32 / 1000);
+
+  // Device memory temperature, only available through hwmon
+  if (gpu_info->base.static_info.mem_temp_sensor && rewindAndReadPattern(gpu_info->memTempFILE, "%u", &out32) == 1)
+    SET_GPUINFO_DYNAMIC(dynamic_info, mem_temp, out32 / 1000);
+
   // Fan speed
+  if (gpu_info->fanHwmonFD >= 0 && chooseFanSensor(gpu_info, gpu_info->fanHwmonFD)) {
+    close(gpu_info->fanHwmonFD);
+    gpu_info->fanHwmonFD = -1;
+  }
   unsigned currentFanSpeed;
   int patternsMatched = rewindAndReadPattern(gpu_info->fanSpeedFILE, "%u", &currentFanSpeed);
   if (patternsMatched == 1) {
-    SET_GPUINFO_DYNAMIC(dynamic_info, fan_speed, currentFanSpeed * 100 / gpu_info->maxFanValue);
+    // The maximum RPM of the fan table is not always the top speed of the fan
+    unsigned fanSpeed = currentFanSpeed * 100 / gpu_info->maxFanValue;
+    SET_GPUINFO_DYNAMIC(dynamic_info, fan_speed, fanSpeed > 100 ? 100 : fanSpeed);
+    if (gpu_info->fanSpeedIsRPM)
+      SET_GPUINFO_DYNAMIC(dynamic_info, fan_rpm, currentFanSpeed);
   }
+  unsigned fanRPM;
+  if (rewindAndReadPattern(gpu_info->fanRPMFILE, "%u", &fanRPM) == 1)
+    SET_GPUINFO_DYNAMIC(dynamic_info, fan_rpm, fanRPM);
 
   // Device power usage
   if (libdrm_amdgpu_handle && _amdgpu_query_sensor_info)
@@ -746,12 +1147,75 @@ static void gpuinfo_amdgpu_refresh_dynamic_info(struct gpu_info *_gpu_info) {
     SET_GPUINFO_DYNAMIC(dynamic_info, power_draw, out32 * 1000);
   }
 
-  nvtop_pcie_link curr_link_characteristics;
-  int ret = nvtop_device_current_pcie_link(gpu_info->amdgpuDevice, &curr_link_characteristics);
-  if (ret >= 0) {
+  unsigned char gpu_metrics[AMDGPU_GPU_METRICS_MAX_SIZE];
+  size_t gpu_metrics_size = amdgpuReadGpuMetrics(gpu_info, gpu_metrics);
+
+  // The PCI tree of a virtual machine does not contain the link of the card to the host, only emulated ports, but the
+  // firmware reports it: it bounds the link as well.
+  nvtop_pcie_link curr_link_characteristics, firmware_link;
+  bool link_valid = nvtop_device_current_pcie_link(gpu_info->amdgpuDevice, &curr_link_characteristics) >= 0;
+  if (amdgpu_gpu_metrics_pcie_link(gpu_metrics, gpu_metrics_size, &firmware_link)) {
+    if (!link_valid || firmware_link.speed < curr_link_characteristics.speed)
+      curr_link_characteristics.speed = firmware_link.speed;
+    if (!link_valid || firmware_link.width < curr_link_characteristics.width)
+      curr_link_characteristics.width = firmware_link.width;
+    link_valid = true;
+  }
+  if (link_valid) {
     SET_GPUINFO_DYNAMIC(dynamic_info, pcie_link_width, curr_link_characteristics.width);
     unsigned pcieGen = nvtop_pcie_gen_from_link_speed(curr_link_characteristics.speed);
     SET_GPUINFO_DYNAMIC(dynamic_info, pcie_link_gen, pcieGen);
+  }
+
+  // The video engine usage of the whole device, which also counts the processes nvtop cannot see, replaces the
+  // estimate from the processes. It is only used for the shared encode and decode meter, as the firmware does not tell
+  // encoding from decoding: both rates get it, and the meter shows the decoder one. The driver reports it in
+  // vcn_busy_percent, converting the value of the firmware: for some APUs since Linux 6.10, and for RDNA 3, RDNA 4 and
+  // the other APUs since 6.15. Otherwise, as on MI300, read gpu_metrics, which some tables only fill for the whole
+  // video block, RDNA 3 and 4 with their busier engine.
+  if (gpu_info->base.static_info.encode_decode_shared) {
+    unsigned vcn_busy;
+    struct amdgpu_metrics_engine_activity video_activity;
+    if (gpu_info->vcnBusyFILE && rewindAndReadPattern(gpu_info->vcnBusyFILE, "%u", &vcn_busy) == 1 && vcn_busy <= 100) {
+      SET_GPUINFO_DYNAMIC(dynamic_info, encoder_rate, vcn_busy);
+      SET_GPUINFO_DYNAMIC(dynamic_info, decoder_rate, vcn_busy);
+    } else if (amdgpu_gpu_metrics_video_activity(gpu_metrics, gpu_metrics_size, &video_activity)) {
+      SET_GPUINFO_DYNAMIC(dynamic_info, encoder_rate, video_activity.average);
+      SET_GPUINFO_DYNAMIC(dynamic_info, decoder_rate, video_activity.average);
+      // The average hides a single saturated engine, as a stream runs on one engine
+      if (video_activity.engines > 1) {
+        SET_GPUINFO_DYNAMIC(dynamic_info, encoder_busiest_engine_rate, video_activity.busiest);
+        SET_GPUINFO_DYNAMIC(dynamic_info, decoder_busiest_engine_rate, video_activity.busiest);
+      }
+    }
+  }
+
+  // The power sensor of an APU measures the whole socket, the CPU included: the firmware of some reports the power of
+  // the graphics block alone. A refresh whose table cannot be read keeps the socket power, as a value is better than
+  // none. There is no power cap of the graphics block alone: the socket one is only shown with the socket power.
+  unsigned gfx_power;
+  bool gfx_power_shown = amdgpu_gpu_metrics_gfx_power(gpu_metrics, gpu_metrics_size, &gfx_power);
+  if (gfx_power_shown)
+    SET_GPUINFO_DYNAMIC(dynamic_info, power_draw, gfx_power);
+
+  // The SoC, fabric and video clocks; those of the second video engine and of the video processing engine say less
+  // about how the GPU performs
+  static const struct {
+    enum amdgpu_metrics_clock clock;
+    const char *name;
+    bool secondary;
+  } extra_clocks[] = {
+      {AMDGPU_METRICS_CLOCK_SOC, "SOCCLK", false},  {AMDGPU_METRICS_CLOCK_FABRIC, "FCLK", false},
+      {AMDGPU_METRICS_CLOCK_VIDEO0, "VCLK", false}, {AMDGPU_METRICS_CLOCK_DECODE0, "DCLK", false},
+      {AMDGPU_METRICS_CLOCK_VIDEO1, "VCLK1", true}, {AMDGPU_METRICS_CLOCK_DECODE1, "DCLK1", true},
+      {AMDGPU_METRICS_CLOCK_VPE, "VPECLK", true},
+  };
+  unsigned clocks[AMDGPU_METRICS_CLOCK_COUNT];
+  if (amdgpu_gpu_metrics_clocks(gpu_metrics, gpu_metrics_size, clocks)) {
+    for (size_t i = 0; i < sizeof(extra_clocks) / sizeof(*extra_clocks); ++i)
+      if (clocks[extra_clocks[i].clock])
+        gpuinfo_add_extra_clock(dynamic_info, extra_clocks[i].name, clocks[extra_clocks[i].clock],
+                                extra_clocks[i].secondary);
   }
 
   // PCIe bandwidth
@@ -772,21 +1236,48 @@ static void gpuinfo_amdgpu_refresh_dynamic_info(struct gpu_info *_gpu_info) {
       SET_GPUINFO_DYNAMIC(dynamic_info, pcie_rx, received);
       SET_GPUINFO_DYNAMIC(dynamic_info, pcie_tx, transmitted);
     }
+  } else {
+    // Without pcie_bw, as on MI300 since Linux 6.9, the firmware reports a single PCIe bandwidth, in whole GB/s. Light
+    // traffic reads 0, but a coarse value is better than none.
+    uint64_t firmware_bandwidth;
+    unsigned dram_reads, dram_writes;
+    if (amdgpu_gpu_metrics_pcie_bandwidth(gpu_metrics, gpu_metrics_size, &firmware_bandwidth)) {
+      SET_GPUINFO_DYNAMIC(dynamic_info, pcie_throughput, firmware_bandwidth * 1000000000 / 1024); // In KiB/s
+    } else if (gpu_info->base.static_info.integrated_graphics &&
+               amdgpu_gpu_metrics_dram_throughput(gpu_metrics, gpu_metrics_size, &dram_reads, &dram_writes)) {
+      // An APU has no PCIe link of its own: its memory traffic is the DRAM one, of the whole SoC, in MB/s
+      SET_GPUINFO_DYNAMIC(dynamic_info, pcie_rx, dram_reads * 1000000ull / 1024);
+      SET_GPUINFO_DYNAMIC(dynamic_info, pcie_tx, dram_writes * 1000000ull / 1024);
+    }
   }
 
+  unsigned powerCap = 0;
+  bool havePowerCap = false;
+
+  /* First try the current enforced power cap */
   if (gpu_info->powerCap) {
-    // The power cap in microwatts
-    unsigned powerCap;
-    int NreadPatterns = rewindAndReadPattern(gpu_info->powerCap, "%u", &powerCap);
-    if (NreadPatterns == 1) {
-      SET_GPUINFO_DYNAMIC(dynamic_info, power_draw_max, powerCap / 1000);
+    if (rewindAndReadPattern(gpu_info->powerCap, "%u", &powerCap) == 1 && powerCap > 0) {
+      havePowerCap = true;
     }
+  }
+
+  /* If unavailable or reported as 0, fall back to the default cap */
+  if (!havePowerCap && gpu_info->powerCapDefault) {
+    if (rewindAndReadPattern(gpu_info->powerCapDefault, "%u", &powerCap) == 1 && powerCap > 0) {
+      havePowerCap = true;
+    }
+  }
+
+  if (havePowerCap && !gfx_power_shown) {
+    SET_GPUINFO_DYNAMIC(dynamic_info, power_draw_max, powerCap / 1000);
   }
 }
 
 static const char drm_amdgpu_pdev_old[] = "pdev";
 static const char drm_amdgpu_vram_old[] = "vram mem";
 static const char drm_amdgpu_vram[] = "drm-memory-vram";
+static const char drm_amdgpu_gtt_old[] = "gtt mem";
+static const char drm_amdgpu_gtt[] = "drm-memory-gtt";
 static const char drm_amdgpu_gfx_old[] = "gfx";
 static const char drm_amdgpu_gfx[] = "drm-engine-gfx";
 static const char drm_amdgpu_compute_old[] = "compute";
@@ -832,16 +1323,25 @@ static bool parse_drm_fdinfo_amd(struct gpu_info *info, FILE *fdinfo_file, struc
       if (*endptr)
         continue;
       client_id_set = true;
-    } else if (!strcmp(key, drm_amdgpu_vram_old) || !strcmp(key, drm_amdgpu_vram)) {
-      // TODO: do we count "gtt mem" too?
-      unsigned long mem_int;
-      char *endptr;
-
-      mem_int = strtoul(val, &endptr, 10);
-      if (endptr == val || (strcmp(endptr, " kB") && strcmp(endptr, " KiB")))
+    } else if (!strcmp(key, drm_amdgpu_vram_old) || !strcmp(key, drm_amdgpu_vram) ||
+               !strcmp(key, drm_amdgpu_gtt_old) || !strcmp(key, drm_amdgpu_gtt)) {
+      // On integrated GPUs, GTT is the primary GPU memory and the device-level
+      // accounting (amdgpu_query_info above) sums it with VRAM, so count both.
+      // On discrete GPUs the device-level accounting is VRAM-only: counting GTT
+      // here would desync the per-process numerator from the device total,
+      // skew gpu_memory_percentage, and can push gpu_memory_usage above
+      // total_memory, causing the value to be dropped entirely.
+      if ((!strcmp(key, drm_amdgpu_gtt_old) || !strcmp(key, drm_amdgpu_gtt)) && !static_info->integrated_graphics)
         continue;
 
-      SET_GPUINFO_PROCESS(process_info, gpu_memory_usage, mem_int * 1024);
+      unsigned long long mem_bytes;
+      if (!extract_drm_fdinfo_size(val, &mem_bytes))
+        continue;
+
+      if (GPUINFO_PROCESS_FIELD_VALID(process_info, gpu_memory_usage))
+        SET_GPUINFO_PROCESS(process_info, gpu_memory_usage, process_info->gpu_memory_usage + mem_bytes);
+      else
+        SET_GPUINFO_PROCESS(process_info, gpu_memory_usage, mem_bytes);
     } else {
       bool is_gfx_old = !strncmp(key, drm_amdgpu_gfx_old, sizeof(drm_amdgpu_gfx_old) - 1);
       bool is_compute_old = !strncmp(key, drm_amdgpu_compute_old, sizeof(drm_amdgpu_compute_old) - 1);
@@ -928,16 +1428,14 @@ static bool parse_drm_fdinfo_amd(struct gpu_info *info, FILE *fdinfo_file, struc
       if (GPUINFO_PROCESS_FIELD_VALID(process_info, gfx_engine_used) &&
           AMDGPU_CACHE_FIELD_VALID(cache_entry, gfx_engine_used) &&
           // In some rare occasions, the gfx engine usage reported by the driver is lowering (might be a driver bug)
-          process_info->gfx_engine_used >= cache_entry->gfx_engine_used &&
-          process_info->gfx_engine_used - cache_entry->gfx_engine_used <= time_elapsed) {
+          process_info->gfx_engine_used >= cache_entry->gfx_engine_used) {
         SET_GPUINFO_PROCESS(process_info, gpu_usage,
                             busy_usage_from_time_usage_round(process_info->gfx_engine_used,
                                                              cache_entry->gfx_engine_used, time_elapsed));
       }
       if (GPUINFO_PROCESS_FIELD_VALID(process_info, compute_engine_used) &&
           AMDGPU_CACHE_FIELD_VALID(cache_entry, compute_engine_used) &&
-          process_info->compute_engine_used >= cache_entry->compute_engine_used &&
-          process_info->compute_engine_used - cache_entry->compute_engine_used <= time_elapsed) {
+          process_info->compute_engine_used >= cache_entry->compute_engine_used) {
         unsigned gfx_usage = GPUINFO_PROCESS_FIELD_VALID(process_info, gpu_usage) ? process_info->gpu_usage : 0;
         SET_GPUINFO_PROCESS(process_info, gpu_usage,
                             gfx_usage + busy_usage_from_time_usage_round(process_info->compute_engine_used,
@@ -946,16 +1444,14 @@ static bool parse_drm_fdinfo_amd(struct gpu_info *info, FILE *fdinfo_file, struc
       }
       if (GPUINFO_PROCESS_FIELD_VALID(process_info, dec_engine_used) &&
           AMDGPU_CACHE_FIELD_VALID(cache_entry, dec_engine_used) &&
-          process_info->dec_engine_used >= cache_entry->dec_engine_used &&
-          process_info->dec_engine_used - cache_entry->dec_engine_used <= time_elapsed) {
+          process_info->dec_engine_used >= cache_entry->dec_engine_used) {
         SET_GPUINFO_PROCESS(process_info, decode_usage,
                             busy_usage_from_time_usage_round(process_info->dec_engine_used,
                                                              cache_entry->dec_engine_used, time_elapsed));
       }
       if (GPUINFO_PROCESS_FIELD_VALID(process_info, enc_engine_used) &&
           AMDGPU_CACHE_FIELD_VALID(cache_entry, enc_engine_used) &&
-          process_info->enc_engine_used >= cache_entry->enc_engine_used &&
-          process_info->enc_engine_used - cache_entry->enc_engine_used <= time_elapsed) {
+          process_info->enc_engine_used >= cache_entry->enc_engine_used) {
         SET_GPUINFO_PROCESS(process_info, encode_usage,
                             busy_usage_from_time_usage_round(process_info->enc_engine_used,
                                                              cache_entry->enc_engine_used, time_elapsed));
@@ -975,12 +1471,17 @@ static bool parse_drm_fdinfo_amd(struct gpu_info *info, FILE *fdinfo_file, struc
     if (static_info->encode_decode_shared)
       SET_GPUINFO_PROCESS(process_info, decode_usage, process_info->decode_usage + process_info->encode_usage);
 
-#ifndef NDEBUG
-    // We should only process one fdinfo entry per client id per update
+    // Check if we already processed this client_id in the current update cycle.
+    // This can happen when a process has multiple file descriptors referencing
+    // the same DRM client (e.g., via DRM master operations).
     struct amdgpu_process_info_cache *cache_entry_check;
     HASH_FIND_CLIENT(gpu_info->current_update_process_cache, &cache_entry->client_id, cache_entry_check);
-    assert(!cache_entry_check && "We should not be processing a client id twice per update");
-#endif
+    if (cache_entry_check) {
+      // Already processed this client_id, free the entry if we allocated it
+      if (cache_entry != cache_entry_check)
+        free(cache_entry);
+      goto parse_fdinfo_exit;
+    }
 
     // Store this measurement data
     RESET_ALL(cache_entry->valid);
@@ -1019,4 +1520,37 @@ static void gpuinfo_amdgpu_get_running_processes(struct gpu_info *_gpu_info) {
   // for us. This avoids going through /proc multiple times per update for multiple GPUs.
   struct gpu_info_amdgpu *gpu_info = container_of(_gpu_info, struct gpu_info_amdgpu, base);
   swap_process_cache_for_next_update(gpu_info);
+
+  // DRM contexts (OpenGL, Vulkan, OpenCL) are already accounted for by the
+  // fdinfo engine counters above. KFD (HSA/ROCm) queues are the AMD compute
+  // queues and are not tracked by the amdgpu context manager, so their work
+  // never shows up there; use the per-process KFD compute unit occupancy to
+  // account for it.
+  if (gpu_info->kfd_gpu_id == 0 || gpu_info->kfd_cu_count == 0)
+    return;
+
+  for (unsigned i = 0; i < _gpu_info->processes_count; ++i) {
+    struct gpu_process *process = &_gpu_info->processes[i];
+    unsigned int cu_occupancy;
+
+    if (!gpuinfo_amdgpu_kfd_cu_occupancy(gpu_info->kfd_gpu_id, process->pid, &cu_occupancy))
+      continue;
+
+    bool had_drm_usage = GPUINFO_PROCESS_FIELD_VALID(process, gpu_usage);
+
+    unsigned int usage = (cu_occupancy * 100 + gpu_info->kfd_cu_count / 2) / gpu_info->kfd_cu_count;
+    if (usage > 100)
+      usage = 100;
+
+    unsigned int drm_usage = had_drm_usage ? process->gpu_usage : 0;
+    unsigned int total_usage = drm_usage + usage;
+    SET_GPUINFO_PROCESS(process, gpu_usage, total_usage > 100 ? 100 : total_usage);
+
+    // The generic fdinfo sweep defaults processes without any DRM engine usage
+    // to graphical. A process known to KFD is a compute process instead.
+    if (process->type == gpu_process_graphical)
+      process->type = had_drm_usage ? gpu_process_graphical_compute : gpu_process_compute;
+    else if (process->type == gpu_process_unknown)
+      process->type = gpu_process_compute;
+  }
 }
