@@ -22,10 +22,11 @@
 #ifndef INTERFACE_V2_H_
 #define INTERFACE_V2_H_
 
-#include "nvtop/interface_options.h"
+#include "list.h"
 
-#include <stdbool.h>
+#include <stdio.h>
 
-void print_snapshot_v2(struct list_head *devices);
+// Prints already refreshed device and process metrics as numeric JSON
+void print_snapshot_v2(FILE *output, struct list_head *devices);
 
 #endif // INTERFACE_V2_H_
