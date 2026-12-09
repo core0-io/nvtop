@@ -4,28 +4,20 @@ on:
   push:
   pull_request:
   workflow_dispatch:
-    inputs:
-      macos:
-        description: Build macOS
-        type: boolean
-        default: false
 
 permissions:
   contents: read
 
 jobs:
   release:
-    runs-on: [self-hosted, Linux, X64]
-    container:
-      image: ${{ vars.MORDOR_REGISTRY }}/ci/buildenv-clojure
-      credentials:
-        username: ${{ secrets.MORDOR_REGISTRY_USERNAME }}
-        password: ${{ secrets.MORDOR_REGISTRY_PASSWORD }}
+    runs-on: ubuntu-latest
     if: github.ref_name == 'master' && github.event_name == 'push'
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -33,32 +25,34 @@ jobs:
           gh release delete latest --yes --cleanup-tag || true
           gh release create latest --target master --latest --notes ""
 
-  build-linux-x64:
-    runs-on: [self-hosted, Linux, X64]
-    container:
-      image: ${{ vars.MORDOR_REGISTRY }}/ci/buildenv-rust
-      credentials:
-        username: ${{ secrets.MORDOR_REGISTRY_USERNAME }}
-        password: ${{ secrets.MORDOR_REGISTRY_PASSWORD }}
+  build:
+    runs-on: ${{ matrix.os }}
 
     if: always()
     needs: [release]
     permissions:
       contents: write
 
+    strategy:
+      fail-fast: false
+
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest]
+
     env:
       BUILD_DIR: build
       DEBIAN_FRONTEND: noninteractive
-      ARTIFACT_NAME: linux-x64
 
-    steps: &build-steps
-    - uses: actions/checkout@7
+    steps:
+    - uses: actions/checkout@v7
       with:
         persist-credentials: false
 
     - name: Install dependencies (Linux)
       if: runner.os == 'Linux'
-      run: $(command -v sudo) apt-get update && $(command -v sudo) apt-get install -y libncurses-dev libdrm-dev libsystemd-dev libgtest-dev
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libncurses-dev libdrm-dev libsystemd-dev libgtest-dev
 
     - name: Install dependencies (macOS)
       if: runner.os == 'macOS'
@@ -77,9 +71,9 @@ jobs:
       run: DESTDIR="$PWD/build/install" cmake --build $BUILD_DIR --target install
 
     - name: Upload
-      uses: actions/upload-artifact@7
+      uses: actions/upload-artifact@v7
       with:
-        name: nvtop ${{ env.ARTIFACT_NAME }}
+        name: nvtop ${{ matrix.os }}
         path: ${{ env.BUILD_DIR }}/install
 
     - name: Upload to release
@@ -89,29 +83,3 @@ jobs:
       run: |
         mv "$PWD/build/install/usr/local/bin/nvtop" nvtop-${{runner.os}}-${{runner.arch}}
         gh release upload latest nvtop-${{runner.os}}-${{runner.arch}} --clobber
-
-  build:
-    runs-on: ${{ matrix.os }}
-
-    if: always()
-    needs: [release]
-    permissions:
-      contents: write
-
-    strategy:
-      fail-fast: false
-
-      matrix:
-        os: [ubuntu-24.04-arm, macos-latest]
-        macos:
-          - ${{ inputs.macos == true }}
-        exclude:
-          - os: macos-latest
-            macos: false
-
-    env:
-      BUILD_DIR: build
-      DEBIAN_FRONTEND: noninteractive
-      ARTIFACT_NAME: ${{ matrix.os }}
-
-    steps: *build-steps
