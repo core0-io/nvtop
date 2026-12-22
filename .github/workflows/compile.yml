@@ -1,12 +1,20 @@
 name: Compile
 
+# Branches are built by their pull request: a push to a branch with one would
+# otherwise build it twice. Run it by hand for a branch without one.
 on:
   push:
+    branches: [master]
   pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
+
+# A new push to a pull request cancels the build of the previous one
+concurrency:
+  group: compile-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   release:
@@ -83,3 +91,32 @@ jobs:
       run: |
         mv "$PWD/build/install/usr/local/bin/nvtop" nvtop-${{runner.os}}-${{runner.arch}}
         gh release upload latest nvtop-${{runner.os}}-${{runner.arch}} --clobber
+
+  fortify:
+    runs-on: ubuntu-latest
+
+    env:
+      BUILD_DIR: build-fortify
+      DEBIAN_FRONTEND: noninteractive
+
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+
+    - name: Install dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libncurses-dev libdrm-dev libsystemd-dev libgtest-dev
+
+    - name: Configure CMake
+      run: >
+        cmake -S . -B $BUILD_DIR -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=Release
+        -DCMAKE_C_FLAGS='-O2 -Wp,-U_FORTIFY_SOURCE,-D_FORTIFY_SOURCE=3'
+        -DCMAKE_CXX_FLAGS='-O2 -Wp,-U_FORTIFY_SOURCE,-D_FORTIFY_SOURCE=3'
+
+    - name: Build
+      run: cmake --build $BUILD_DIR
+
+    - name: Test
+      run: ctest --test-dir $BUILD_DIR --output-on-failure

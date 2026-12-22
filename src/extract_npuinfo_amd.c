@@ -117,7 +117,8 @@ static bool read_str(const char *dir, const char *file, char *buf, size_t len) {
 // The accel device belongs to AMD's NPU driver if its driver symlink ends in "amdxdna".
 static bool is_amdxdna(const char *sysfs_dev) {
   char link[PATH_MAX], target[PATH_MAX];
-  snprintf(link, sizeof(link), "%s/driver", sysfs_dev);
+  if (snprintf(link, sizeof(link), "%s/driver", sysfs_dev) >= (int)sizeof(link))
+    return false;
   ssize_t n = readlink(link, target, sizeof(target) - 1);
   if (n <= 0)
     return false;
@@ -266,9 +267,7 @@ static bool parse_drm_fdinfo_amdxdna(struct gpu_info *info, FILE *fdinfo_file, s
   uint64_t memory;
   if (amdxdna_client_memory(&client, &memory))
     SET_GPUINFO_PROCESS(process_info, gpu_memory_usage, memory);
-  // NPU work is compute by definition; the generic sweep also defaults unknown
-  // NPU process types to compute.
-  process_info->type |= gpu_process_compute;
+  process_info->type = client.have_busy && !client.busy_ns ? gpu_process_idle : gpu_process_compute;
   amdxdna_account_busy(npu, &client, process_info);
   return true;
 }

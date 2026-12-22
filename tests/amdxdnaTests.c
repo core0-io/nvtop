@@ -159,6 +159,7 @@ static bool process_utilization(void) {
   CHECK(file);
   CHECK(parse_drm_fdinfo_amdxdna(&npu.base, file, &process));
   fclose(file);
+  CHECK(process.type == gpu_process_idle);
   CHECK(!GPUINFO_PROCESS_FIELD_VALID(&process, gpu_usage));
 
   swap_process_cache_for_next_update(&npu);
@@ -176,6 +177,7 @@ static bool process_utilization(void) {
   CHECK(file);
   CHECK(parse_drm_fdinfo_amdxdna(&npu.base, file, &next));
   fclose(file);
+  CHECK(next.type == gpu_process_compute);
   CHECK(GPUINFO_PROCESS_FIELD_VALID(&next, gpu_usage));
   CHECK(next.gpu_usage >= 45 && next.gpu_usage <= 55);
 
@@ -482,7 +484,7 @@ static bool firmware_utilization_retry(void) {
 
   /* Once the table reads, the next refresh finds it */
   CHECK(rmdir(table_path) == 0);
-  snprintf(path, sizeof(path), "%s/0000:c4:00.0", amdgpu_root);
+  CHECK(snprintf(path, sizeof(path), "%s/0000:c4:00.0", amdgpu_root) < (int)sizeof(path));
   CHECK(rmdir(path) == 0);
   const uint16_t power = 1500;
   CHECK(add_gpu_metrics(amdgpu_root, "0000:c4:00.0", 264, 3, 0, (const unsigned char *)&power, 116, sizeof(power)));

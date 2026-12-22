@@ -4,10 +4,11 @@ NVTOP stands for Neat Videocard TOP, a GPU and accelerator task monitor with an
 interface similar to htop. It displays utilization, memory, temperature, power,
 and running processes for multiple devices.
 
-NVTOP supports AMD, Apple, Huawei Ascend, Intel, NVIDIA, Qualcomm Adreno GPUs
-and AI accelerators, Broadcom VideoCore, Rockchip, MetaX, Enflame, Tenstorrent,
-Iluvatar CoreX, T-Head PPU, Intel Gaudi, and ARM Mali devices. Available metrics
-depend on your hardware, driver, and operating system.
+NVTOP supports AMD, Apple, Huawei Ascend, Intel, NVIDIA, NVIDIA Tegra (Jetson),
+Qualcomm Adreno GPUs and AI accelerators, Broadcom VideoCore, Rockchip, MetaX,
+Enflame, Tenstorrent, Iluvatar CoreX, T-Head PPU, Intel Gaudi, and ARM Mali
+devices. Available metrics depend on your hardware, driver, and operating
+system.
 
 ![NVTOP interface](screenshot/NVTOP_ex1.png)
 
@@ -111,6 +112,14 @@ chmod u+x "nvtop-<version>-<arch>.AppImage"
 The AppImage requires glibc 2.28 or newer (for example, Ubuntu 20.04+, Debian 10+,
 or RHEL 8+) and your GPU drivers installed on the host.
 
+The AppImage also holds `nvtop-aggregate`: give `aggregate` as the first
+argument, or call it through a link named `nvtop-aggregate`:
+
+```bash
+./"nvtop-<version>-<arch>.AppImage" aggregate --log aggregate.log 'ssh -n a nvtop -l' 'ssh -n b nvtop -l' \
+  | ./"nvtop-<version>-<arch>.AppImage" -R -
+```
+
 ### Snap
 
 Install the Snap and connect the permissions for the features you need:
@@ -128,6 +137,19 @@ snap connect nvtop:system-observe
 Listing the processes using AMD, Intel and other GPUs driven by in-kernel
 drivers requires snapd from 2026 or newer. With older versions, the devices are
 still monitored but their processes are not shown.
+
+The Snap also holds `nvtop-aggregate`, run as `nvtop.nvtop-aggregate`. Its
+`ssh` sources need access to your SSH keys and configuration:
+
+```bash
+# Allow nvtop-aggregate to read ~/.ssh
+snap connect nvtop:ssh-keys
+nvtop.nvtop-aggregate --log aggregate.log 'ssh -n a nvtop -l' 'ssh -n b nvtop -l' | nvtop -R -
+```
+
+The Snap cannot add hosts to `~/.ssh/known_hosts`: connect to each host once
+with `ssh` outside the Snap first. Its configuration file is
+`~/snap/nvtop/current/.config/nvtop/aggregate.ini`.
 
 ### Conda-forge
 
@@ -180,27 +202,40 @@ Use these keys to control the interface:
 | `F2` | Open setup to choose devices, charts, and display options |
 | `F6` | Change the process sort order |
 | `F9` | Send a signal to the selected process |
-| `F12` | Save preferences for future runs |
 | `F10`, `q`, or `Esc` | Quit |
+
+The mouse works too: click a shortcut in the bottom bar, click a process to
+select it, scroll the list with the wheel, and click a column header to sort by
+it (click again to reverse the order). In the sort, signal, and setup windows,
+click an entry to select it and double-click it to apply it (a signal is only
+sent with `Enter` or its shortcut). In setup, the wheel changes the selected
+value that `+`/`-` change, such as the update interval. To select text in the
+terminal, hold `Shift` while dragging, or turn **Mouse support** off in **F2 →
+General** (`--no-mouse` turns it off for one run).
 
 Each device header sits above its chart by default. Header and chart groups
 stack vertically, or share a row when the terminal is too short. To restore
 the layout with all headers above all charts, open **F2 → General** and disable
 **Group device headers with their plots**. The layout changes when you leave
-setup; **F12** saves the choice for future runs. When the terminal is too
-narrow for one header per chart, the headers of neighbouring charts stack in a
-column above them, in GPU order. Charts are merged only when they cannot fit
-otherwise, and very small terminals keep all headers above the charts.
+setup; the choice is saved automatically when NVTOP exits cleanly. When the
+terminal is too narrow for one header per chart, the headers of neighbouring
+charts stack in a column above them, in GPU order. Charts are merged only when
+they cannot fit otherwise, and very small terminals keep all headers above the
+charts.
 
 If headers or plots look misplaced, use the optional simulated
 [layout preview to reproduce and report the problem](#reporting-layout-problems).
 It also lets you explore layouts with more GPUs than your machine has.
 
+To show the name of the machine at the end of the shortcut bar, enable
+**Show the hostname** in **F2 → General**, or set `NVTOP_HOSTNAME` to the name
+to show for the run.
+
 To hide panels, enable **Hide device headers** or **Hide plots** in
 **F2 → General**, or **Don't display the process list** in **F2 → Processes**.
-The layout updates when you leave setup; **F12** saves the settings. Hiding
-plots preserves your selected metrics so they return when you show plots again,
-with their history starting over.
+The layout updates when you leave setup; the settings are saved on a clean exit.
+Hiding plots preserves your selected metrics so they return when you show plots
+again, with their history starting over.
 The command-line equivalents are `--no-headers`, `-p` / `--no-plot`, and
 `-P` / `--no-processes`.
 
@@ -226,8 +261,16 @@ automatically when the locale is not UTF-8, on the Linux console, or when it
 was built without wide-character ncurses. The legacy bars are also used with
 `--no-color` or on terminals with fewer than 8 colors.
 
-Preferences saved with `F12` are stored in `$XDG_CONFIG_HOME/nvtop/interface.ini`
-(usually `~/.config/nvtop/interface.ini`); use `-c` to choose another file.
+Preferences changed during a run are saved automatically when the interactive
+monitor or replay exits cleanly, including when a replay reaches its end. They
+are stored in `$XDG_CONFIG_HOME/nvtop/interface.ini` (usually
+`~/.config/nvtop/interface.ini`); use `-c` to choose another file. Changes made
+in setup are kept for future runs. Command-line options, `NVTOP_HOSTNAME` and
+the replay's refresh interval apply to the current run only: they do not
+replace the saved settings unless you change the corresponding option in setup.
+The settings of GPUs that are not present are kept, and a replay leaves those
+of the local GPUs untouched. Snapshot modes (`-s` and `-l`) and the layout
+preview do not save interface preferences.
 
 ![NVTOP Setup Window](screenshot/Nvtop-config.png)
 
@@ -239,8 +282,59 @@ man nvtop
 ```
 
 For scripting, `nvtop --snapshot` (`-s`) prints a JSON snapshot and
-`nvtop --loop` (`-l`) prints snapshots repeatedly. Snapshots report both GPU
-temperatures, as `temp` and `hotspot_temp`.
+`nvtop --loop` (`-l`) prints snapshots repeatedly, as a JSON text sequence
+(RFC 7464): each snapshot is between two record separators (RS, `0x1E`), which
+`jq --seq` reads. Each snapshot is an object with the format version,
+`nvtop_snapshot_format_version`, the `host` name of the machine, and the list
+of `devices`. The format version changes only when keys are removed or renamed, or
+values change meaning; new keys can appear without it changing. Snapshots
+report both GPU temperatures, as `temp` and `hotspot_temp`. Measurements are
+JSON numbers in SI units (temperatures in millikelvin, clocks in hertz, power in
+milliwatts, memory in bytes); [docs/snapshot-format.md](docs/snapshot-format.md)
+describes every key.
+
+`nvtop --replay` (`-R`) shows the snapshots of `-l` in the interface instead of
+the local devices, from a file, a named pipe or `-` for stdin. For example, to
+watch the devices of another machine:
+
+```bash
+nvtop -R <(ssh -n host nvtop -l -d 10)
+```
+
+Run `ssh` with `-n`, or it reads the keys meant for nvtop. A recording replays
+at the pace it was written, and the interface refreshes as often as `-l` writes
+(`-d`, 0.1 s by default). A `-d` of its own, or an interval chosen in the setup
+window (F2), makes it refresh less often, never more. The processes of a
+replay belong to the other machine and cannot be killed.
+
+`nvtop-aggregate` merges the snapshots of several machines, so that one nvtop
+shows all their devices, each named after its machine (`GPU @host`):
+
+```bash
+nvtop-aggregate --log aggregate.log 'ssh a nvtop -l -d 10' 'ssh b nvtop -l -d 10' | nvtop -R -
+```
+
+Each source is a command, started again when it exits, or `@path` for a file or
+a named pipe: `nvtop-aggregate @a @b | nvtop -R -` shows two recordings of
+`nvtop -l` together, and redirecting the output instead of piping it records
+the merged stream. A machine that stops answering keeps its devices, without
+readings, and the others keep updating. Use `--log`: messages written to the
+terminal would draw over nvtop. The commands run without the terminal and
+cannot ask for a password in it, so use SSH keys; one that would ask fails, as
+the log tells. The merged view updates as often as the fastest machine: the
+`-d` of their `nvtop -l` sets it.
+
+`--save-config` keeps the sources and options in
+`~/.config/nvtop/aggregate.ini` (or `$XDG_CONFIG_HOME/nvtop/aggregate.ini`),
+so that the next times only `nvtop-aggregate | nvtop -R -` is needed:
+
+```bash
+nvtop-aggregate --save-config --log aggregate.log 'ssh a nvtop -l -d 10' 'ssh b nvtop -l -d 10' | nvtop -R -
+nvtop-aggregate | nvtop -R -
+```
+
+`--config <file>` uses another file, e.g. one per group of machines. See
+`man nvtop-aggregate` for the options and the file.
 
 ### Reading the Display
 
@@ -266,9 +360,9 @@ changes the interactive display: snapshots always report the device memory in
 `system_free_memory`.
 
 `SYS-FAN` indicates that an integrated device has no fan of its own and relies
-on system cooling (snapshots report `"System Fan"`). Versions up to 3.4.0 showed
-`CPU-FAN` / `"CPU Fan"` instead. Metrics the hardware or driver does not
-provide appear as `N/A`.
+on system cooling (snapshots report `integrated_graphics` without `fan_speed` or
+`fan_rpm`). Versions up to 3.4.0 showed `CPU-FAN` instead. Metrics the hardware
+or driver does not provide appear as `N/A`.
 
 ## GPU and Accelerator Support
 
@@ -325,11 +419,24 @@ With `xe`, discrete Arc A and B series GPUs show their memory temperature since
 Linux 6.15. On Arc B series, since Linux 7.0, the GPU and memory temperatures
 turn yellow and red as they near their limits.
 
-With `xe`, SR-IOV physical and virtual functions are listed as separate devices.
-Their utilization requires `CAP_PERFMON` and a recent kernel. Configure virtual
-functions before starting NVTOP; changing their number while monitoring causes
-NVTOP to exit. Monitoring keeps these devices from entering their deepest idle
-power state; deselect them in setup to allow that state.
+With `xe`, the SR-IOV virtual functions of a GPU are shown under its physical
+function, including those passed to a virtual machine. The device header shows
+the utilization and memory of each function, with bars, compactly or not at all
+(F2, Devices); a smaller terminal shows less. The process list becomes a tree:
+each device has a row with its own values and its processes below it, followed
+by a row for each virtual function with its processes below it. The other GPUs
+take the same tree. **Process tree** in F2 → Processes is **Auto** by default,
+the tree only with virtual functions; **Always** shows it without them too. The
+utilization of the virtual functions requires `CAP_PERFMON` and Linux 6.16 or
+newer. Their memory use and processes are only shown for virtual functions that
+the `xe` driver runs on the host. Configure virtual functions and bind their
+drivers before starting NVTOP: a virtual
+function bound to `xe` later shows its new driver, but its memory and processes
+only after a restart, and changing the number of virtual functions while
+monitoring causes NVTOP to exit. When their utilization is measured, monitoring
+a GPU with virtual functions keeps its engines out of their idle power state
+(RC6); deselect it in setup to allow that state. The `xe` driver itself keeps
+such a GPU out of runtime suspend while virtual functions are enabled.
 
 ### Intel NPU
 
@@ -371,6 +478,9 @@ NVIDIA GPUs require the NVML library provided by the NVIDIA driver. GPUs from
 the Kepler generation onward are generally supported; see the
 [NVML documentation](http://docs.nvidia.com/deploy/nvml-api/nvml-api-reference.html#nvml-api-reference)
 for compatibility details.
+
+The integrated GPU of Jetson modules driven by `nvgpu` (Xavier, Orin) is
+monitored without NVML; see [NVIDIA Tegra](#nvidia-tegra).
 
 GPUs that report their memory temperature (datacenter GPUs) show it after the
 memory clock, as in `MEM 1215MHz  38°C`. It turns yellow within 5°C of the
@@ -455,9 +565,8 @@ Huawei Ascend devices are supported with the DCMI library from CANN, tested on
 910B3 hardware. Support is disabled by default on Linux: when building from
 source, enable it with `-DASCEND_SUPPORT=ON`. For a CANN installation outside
 the standard locations, also set `-DASCEND_ROOT=/path/to/Ascend`. Enabling
-Ascend turns the NVIDIA, AMD, Intel, Adreno, Mali and MetaX/Iluvatar backends
-off by default; re-enable any you need with their CMake options. Metrics depend
-on what the installed driver supports.
+Ascend turns the other backends off by default; re-enable any you need with
+their CMake options. Metrics depend on what the installed driver supports.
 
 Devices with HBM also show its temperature after the memory clock. The driver
 reports no limit for it, so it is not colored.
@@ -491,6 +600,40 @@ is available.
 
 Rockchip NPU support has been tested on Orange Pi 5 Plus. It provides frequency,
 temperature, and utilization.
+
+### NVIDIA Tegra
+
+The integrated GPU of NVIDIA Jetson modules running Linux for Tegra (the
+`nvgpu` driver) is supported without NVML or any extra library. It has been
+tested on a Jetson AGX Xavier with JetPack 5 (L4T R35.7). Other Jetson modules
+are expected to work but have not been tested.
+
+| Metric | Requires |
+| --- | --- |
+| GPU utilization, clock and temperature | |
+| Encode and decode utilization | |
+| Fan speed | |
+| Power | root |
+| Memory clock | root |
+| Processes and their GPU memory | root |
+
+Utilization is reported for the whole GPU: Tegra does not report per-process
+utilization, nor whether a process uses the GPU for graphics or compute. The
+fan is the module's fan, which cools the whole SoC.
+
+Power is the GPU's own where the module measures it separately, as on AGX
+Xavier. On AGX Orin, where the GPU shares its power rail with the rest of the
+SoC, it is the power of both. Modules where the GPU shares a rail with the CPU,
+such as Orin NX and Orin Nano, show no power.
+
+The GPU shares the system RAM. As root, NVTOP lists the processes holding GPU
+memory and `MEM` shows their total; this memory also includes the buffers of
+the camera and video engines. Otherwise `MEM` shows the system RAM usage and no
+process is listed. Processes are not listed inside a container with its own
+PID namespace, nor from the Snap, which cannot read the memory clock either.
+
+Refresh intervals shorter than half a second keep the GPU from powering down
+while NVTOP runs.
 
 ### MetaX
 
@@ -598,6 +741,7 @@ marked *runtime* are loaded when NVTOP starts, so they are not needed to build:
 | Intel NPU, AMD NPU | none | `INTEL_NPU_SUPPORT`, `AMD_NPU_SUPPORT` |
 | ARM Mali (Panfrost, Panthor) | libdrm | `PANFROST_SUPPORT`, `PANTHOR_SUPPORT` |
 | Qualcomm AI accelerators | libsystemd or libudev; optional QMonitor SDK module | `QUALCOMM_CLOUD_AI_SUPPORT` |
+| NVIDIA Tegra | none | `TEGRA_SUPPORT` |
 
 Support for each vendor is enabled by default where available and can be turned
 off with `-D<OPTION>=OFF`. Then build:
@@ -667,10 +811,13 @@ Match the settings to the NVTOP layout you want to report:
 | `--metrics N` | Number of metrics plotted per GPU, from 0 (no plot) to 4 (default: 2) |
 | `--metrics 1,2,3,4` | Separate metric counts for GPUs 0, 1, 2 and 3; the list repeats if there are more GPUs |
 | `--extra-rows N` | Extra rows below each standard three-row header, from 0 to 3 (default: 0) |
+| `--sriov-vfs N` | Make GPU 0 an SR-IOV physical function with N virtual functions, from 0 to 63 (default: 0) |
+| `--sriov-vfs 4,0,8` | Separate virtual function counts for GPUs 0, 1 and 2; the GPUs after the list have none |
 | `--legacy-layout` | Start with all headers above all plots |
 | `--no-headers` | Hide the device headers |
 | `-p`, `--no-plot` | Hide all plots while preserving the selected metrics |
 | `-P`, `--no-processes` | Hide the simulated process list |
+| `--no-mouse` | Leave the mouse to the terminal |
 
 You can combine the visibility options, just as in NVTOP. For example, show
 only plots for four GPUs with two metrics each:
