@@ -21,13 +21,34 @@
 
 #include "nvtop/interface_v2.h"
 #include "nvtop/extract_gpuinfo_common.h"
-#include "nvtop/interface.h"
+#include "nvtop/json/snapshot_writer.h"
 
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
 
-static const char *PROCESS_TYPE_STRING[] = {"unknown", "graphical", "compute", "graphical_compute", "type_count"};
+static const char *process_type_name(enum gpu_process_type type) {
+  switch ((unsigned)type) {
+  case gpu_process_graphical:
+    return "graphical";
+  case gpu_process_compute:
+    return "compute";
+  case gpu_process_graphical_compute:
+    return "graphical_compute";
+  case gpu_process_video:
+    return "video";
+  case gpu_process_graphical | gpu_process_video:
+    return "graphical_video";
+  case gpu_process_compute | gpu_process_video:
+    return "compute_video";
+  case gpu_process_all_work:
+    return "graphical_compute_video";
+  case gpu_process_idle:
+    return "idle";
+  default:
+    return "unknown";
+  }
+}
 
 void print_snapshot_v2(FILE *output, struct list_head *devices) {
   struct gpu_info *device;
@@ -221,7 +242,7 @@ void print_snapshot_v2(FILE *output, struct list_head *devices) {
         fprintf(output, "%s\"%s\": %u,\n", indent_level_eight, decoder_util_field, process->decode_usage);
       }
 
-      fprintf(output, "%s\"process_type\": \"%s\",\n", indent_level_eight, PROCESS_TYPE_STRING[process->type]);
+      fprintf(output, "%s\"process_type\": \"%s\",\n", indent_level_eight, process_type_name(process->type));
       fprintf(output, "%s\"pid\": \"%d\"\n", indent_level_eight, (int)process->pid);
 
       fprintf(output, "%s}", indent_level_six);

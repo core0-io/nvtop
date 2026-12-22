@@ -1,6 +1,5 @@
 /*
- *
- * Copyright (C) 2023 Robin Voetter <robin@voetter.nl>
+ * Copyright (C) 2026 NVTOP contributors
  *
  * This file is part of Nvtop.
  *
@@ -11,19 +10,20 @@
  *
  * Nvtop is distributed in the hope that it will be useful,
  * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with nvtop.  If not, see <http://www.gnu.org/licenses/>.
- *
+ * along with nvtop. If not, see <http://www.gnu.org/licenses/>.
  */
 
-#include "list.h"
-#include "nvtop/info_messages.h"
+#ifndef NVTOP_JSON_H__
+#define NVTOP_JSON_H__
 
-void get_info_messages(struct list_head *devices, unsigned *num_messages, const char ***messages) {
-  (void) devices;
-  (void) messages;
-  *num_messages = 0;
-}
+// The snapshots of nvtop -s and nvtop -l: writing them and reading them back
+
+#include "nvtop/json/json_shared.h"
+#include "nvtop/json/snapshot_reader.h"
+#include "nvtop/json/snapshot_writer.h"
+
+#endif // NVTOP_JSON_H__

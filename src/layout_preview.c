@@ -31,10 +31,17 @@
 #include <string.h>
 #include <unistd.h>
 
+#define PREVIEW_MAX_SRIOV_VFS 63
+
+static const enum gpu_process_type simulated_process_types[] = {gpu_process_idle,      gpu_process_compute,
+                                                                gpu_process_graphical, gpu_process_all_work,
+                                                                gpu_process_video,     gpu_process_unknown};
+
 struct simulated_gpu {
   struct gpu_info info;
-  struct gpu_process processes[2];
-  char commands[2][64];
+  struct gpu_process processes[ARRAY_SIZE(simulated_process_types)];
+  char commands[ARRAY_SIZE(simulated_process_types)][64];
+  struct gpu_sriov_function functions[PREVIEW_MAX_SRIOV_VFS + 1];
 };
 
 static struct gpu_vendor simulated_vendor = {.name = "Layout preview"};
@@ -44,10 +51,12 @@ static const char help[] = "Usage: nvtop-layout-preview [options]\n"
                            "  --gpus N            Simulated GPUs, 1..64 (default: 4)\n"
                            "  --metrics N[,N...]  Metrics per GPU, 0..4 (default: 2); repeat a list across GPUs\n"
                            "  --extra-rows N      Extra info rows per header, 0..3 (default: 0)\n"
+                           "  --sriov-vfs N,...   VFs of GPU 0, or of each GPU of a list, 0..63 (default: 0)\n"
                            "  --legacy-layout     Start with all headers above all charts\n"
                            "  --no-headers        Hide device headers\n"
                            "  -p, --no-plot       Hide plots, keeping the selected metrics\n"
                            "  -P, --no-processes  Hide the simulated process list\n"
+                           "  --no-mouse          Leave the mouse to the terminal\n"
                            "  --help              Show this help\n"
                            "\n"
                            "Resize your terminal to explore the layout. Press t to switch layouts,\n"
@@ -78,6 +87,25 @@ static bool parse_metrics(const char *text, unsigned counts[MAX_CHARTS], unsigne
       return true;
     if (*text++ != ',' || !*text)
       return false;
+  }
+  return false;
+}
+
+// The VFs of the GPUs, in order: "4" or "4,0,8". The GPUs after the list
+// have none.
+static bool parse_sriov_vfs(const char *text, unsigned counts[MAX_CHARTS], unsigned *count) {
+  *count = 0;
+  while (*count < MAX_CHARTS && *text >= '0' && *text <= '9') {
+    char *end;
+    unsigned long parsed = strtoul(text, &end, 10);
+    if (parsed > PREVIEW_MAX_SRIOV_VFS)
+      return false;
+    counts[(*count)++] = (unsigned)parsed;
+    if (!*end)
+      return true;
+    if (*end != ',' || !end[1])
+      return false;
+    text = end + 1;
   }
   return false;
 }
@@ -116,6 +144,12 @@ static int read_preview_key(enum preview_input_state *state, unsigned interval) 
       timeout(50);
       break;
     case preview_input_escape:
+      // A click right after Escape is not an Alt combination: Escape is alone
+      if (key == KEY_MOUSE) {
+        ungetch(key);
+        *state = preview_input_key;
+        return 27;
+      }
       if (key != ']') {
         *state = preview_input_key;
         return ERR; // Ignore Alt combinations, as nvtop does.
@@ -140,6 +174,49 @@ static unsigned wave(double seconds, unsigned device, double offset) {
   return (unsigned)(50.0 + 40.0 * sin(seconds * 0.7 + device * 1.3 + offset));
 }
 
+// The PF's own work, then VFs alternately driven by xe on the host and passed
+// to a virtual machine. The second process of the GPU runs on VF1.
+static void initialize_simulated_sriov(struct simulated_gpu *gpu, unsigned id, unsigned vfs) {
+  if (!vfs)
+    return;
+  gpu->info.sriov_functions = gpu->functions;
+  gpu->info.sriov_function_count = vfs + 1;
+  gpu->info.static_info.encode_decode_shared = true;
+  for (unsigned fn = 0; fn <= vfs; ++fn) {
+    snprintf(gpu->functions[fn].pdev, sizeof(gpu->functions[fn].pdev), "0000:%02x:00.%u", (id + 1) & 0xff, fn);
+    snprintf(gpu->functions[fn].driver, sizeof(gpu->functions[fn].driver), "%s", fn % 2 || !fn ? "xe" : "vfio-pci");
+  }
+  gpu->processes[1].sriov_function = 1;
+}
+
+static void update_simulated_sriov(struct simulated_gpu *gpu, unsigned id, double seconds) {
+  for (unsigned fn = 0; fn < gpu->info.sriov_function_count; ++fn) {
+    struct gpu_sriov_function *function = &gpu->functions[fn];
+    function->gpu_util_valid = function->decoder_valid = function->encoder_valid = true;
+    // Each GPU has values of its own
+    unsigned wave_id = fn + 5 * id;
+    function->gpu_util_rate = wave(seconds, wave_id, 0.5) / 2;
+    function->encoder_rate = function->decoder_rate = wave(seconds, wave_id, 2.5) / 4;
+    // The memory of a VF is only known when its driver runs on the host
+    function->memory_valid = function->total_memory_valid = fn && !strcmp(function->driver, "xe");
+    function->total_memory = 4ull * 1024 * 1024 * 1024;
+    function->used_memory = function->total_memory * wave(seconds * 0.4, wave_id, 1.0) / 100;
+  }
+  // The processes of a VF driven by xe on the host are all the work on it
+  // that nvtop sees: the one process takes most of the load and the memory of
+  // the VF, the rest standing for sampling and the allocations of the driver
+  for (unsigned i = 0; i < gpu->info.processes_count; ++i) {
+    struct gpu_process *process = &gpu->processes[i];
+    if (!process->sriov_function || process->sriov_function >= gpu->info.sriov_function_count)
+      continue;
+    const struct gpu_sriov_function *function = &gpu->functions[process->sriov_function];
+    SET_GPUINFO_PROCESS(process, gpu_usage, function->gpu_util_rate * 95 / 100);
+    SET_GPUINFO_PROCESS(process, gpu_memory_usage, function->used_memory * 95 / 100);
+    SET_GPUINFO_PROCESS(process, gpu_memory_percentage,
+                        (unsigned)(100 * process->gpu_memory_usage / function->total_memory));
+  }
+}
+
 static void initialize_simulated_gpu(struct simulated_gpu *gpu, unsigned id, unsigned extra_rows) {
   struct gpuinfo_static_info *info = &gpu->info.static_info;
   gpu->info.vendor = &simulated_vendor;
@@ -151,7 +228,7 @@ static void initialize_simulated_gpu(struct simulated_gpu *gpu, unsigned id, uns
   SET_GPUINFO_STATIC(info, temperature_slowdown_threshold, 90);
   SET_GPUINFO_STATIC(info, temperature_shutdown_threshold, 105);
   SET_GPUINFO_STATIC(info, n_shared_cores, 80);
-  SET_GPUINFO_STATIC(info, l2cache_size, 6144);
+  SET_GPUINFO_STATIC(info, l2cache_size, 6144 * 1024);
   SET_GPUINFO_STATIC(info, n_exec_engines, 4);
 
   static const char *clock_names[MAX_EXTRA_CLOCK_DOMAINS] = {"SM", "GFX", "MEM", "VID", "SOC", "XBAR", "SYS", "COPY"};
@@ -166,13 +243,13 @@ static void initialize_simulated_gpu(struct simulated_gpu *gpu, unsigned id, uns
   SET_VALID(gpuinfo_extra_clocks_valid, dynamic->valid);
 
   gpu->info.processes = gpu->processes;
-  gpu->info.processes_count = 2;
-  gpu->info.processes_array_size = 2;
-  for (unsigned i = 0; i < 2; ++i) {
+  gpu->info.processes_count = ARRAY_SIZE(gpu->processes);
+  gpu->info.processes_array_size = ARRAY_SIZE(gpu->processes);
+  for (unsigned i = 0; i < ARRAY_SIZE(gpu->processes); ++i) {
     struct gpu_process *process = &gpu->processes[i];
     snprintf(gpu->commands[i], sizeof(gpu->commands[i]), "simulated-workload --gpu %u --job %u", id, i);
-    process->pid = 10000 + id * 2 + i;
-    process->type = gpu_process_compute;
+    process->pid = 10000 + id * ARRAY_SIZE(gpu->processes) + i;
+    process->type = simulated_process_types[i];
     SET_GPUINFO_PROCESS(process, cmdline, gpu->commands[i]);
     SET_GPUINFO_PROCESS(process, user_name, "demo");
     SET_GPUINFO_PROCESS(process, cpu_memory_res, 512ul * 1024 * 1024);
@@ -207,19 +284,27 @@ static void update_simulated_gpu(struct simulated_gpu *gpu, unsigned id, double 
   SET_GPUINFO_DYNAMIC(info, hmx_util_rate, wave(seconds, id, 3.5));
   for (unsigned i = 0; i < info->extra_clock_count; ++i)
     info->extra_clocks[i].speed = 400 + load * 10 + i * 100;
-  gpu->info.processes_count = 2;
-  for (unsigned i = 0; i < 2; ++i) {
+  gpu->info.processes_count = ARRAY_SIZE(gpu->processes);
+  for (unsigned i = 0; i < ARRAY_SIZE(gpu->processes); ++i) {
     struct gpu_process *process = &gpu->processes[i];
-    SET_GPUINFO_PROCESS(process, gpu_usage, load / (i + 2));
+    // The jobs of known work share half, a quarter, an eighth and a sixteenth
+    // of the load and of the memory, the idle and unknown jobs a 32nd of the
+    // memory, the idle one no load: the jobs never sum past the device.
+    bool idle = process->type == gpu_process_idle;
+    unsigned share = idle || process->type == gpu_process_unknown ? 32 : 1u << i;
+    SET_GPUINFO_PROCESS(process, gpu_usage, idle ? 0 : load / share);
     SET_GPUINFO_PROCESS(process, cpu_usage, 10 + load / (i + 1));
-    SET_GPUINFO_PROCESS(process, gpu_memory_usage, info->used_memory / (i + 2));
-    SET_GPUINFO_PROCESS(process, gpu_memory_percentage, memory / (i + 2));
+    SET_GPUINFO_PROCESS(process, gpu_memory_usage, info->used_memory / share);
+    SET_GPUINFO_PROCESS(process, gpu_memory_percentage, memory / share);
   }
+  update_simulated_sriov(gpu, id, seconds);
 }
 
 static void draw_preview_shortcuts(struct nvtop_interface *interface, unsigned count) {
-  // Keep nvtop's filter prompt and applied-query indicator visible.
-  if (interface->setup_win.visible || interface_is_typing_filter(interface) || interface->process.filter[0])
+  // Keep nvtop's filter prompt and applied-query indicator visible, and the
+  // shortcuts of its sort window.
+  if (interface->help_visible || interface->setup_win.visible ||
+      interface->process.option_window.state != nvtop_option_state_hidden || interface->process.filter[0])
     return;
   char text[160];
   bool can_filter = !interface->options.hide_processes_list &&
@@ -230,6 +315,24 @@ static void draw_preview_shortcuts(struct nvtop_interface *interface, unsigned c
   WINDOW *window = interface->shortcut_window;
   werase(window);
   waddnstr(window, text, getmaxx(window) - 1);
+  // The shortcuts of nvtop's bar are not shown: these are clicked instead
+  static const struct {
+    const char *label;
+    int key;
+  } shortcuts[] = {{"F4: filter", KEY_F(4)},
+                   {"d: dump & quit", 'd'},
+                   {"t: switch layout", 't'},
+                   {"F2: setup", KEY_F(2)},
+                   {"q: quit", 'q'}};
+  interface_clear_shortcut_regions(interface);
+  for (size_t i = 0; i < sizeof(shortcuts) / sizeof(shortcuts[0]); ++i) {
+    const char *found = strstr(text, shortcuts[i].label);
+    if (found) {
+      int start = (int)(found - text);
+      int end = start + (int)strlen(shortcuts[i].label);
+      interface_add_shortcut_region(interface, start, end < getcurx(window) ? end : getcurx(window), shortcuts[i].key);
+    }
+  }
   wnoutrefresh(window);
   doupdate();
 }
@@ -287,7 +390,8 @@ static void write_preview_header(FILE *stream, const struct device_window *devic
                 {"mem_util_no_enc_and_dec", device->mem_util_no_enc_and_dec},
                 {"encode", device->encode_util},
                 {"decode", device->decode_util},
-                {"encdec", device->encdec_util}};
+                {"encdec", device->encdec_util},
+                {"sriov", device->sriov_block}};
   // These bounds come from the allocated windows, not a second layout calculation.
   // The utilization variants intentionally overlap; only one variant is drawn.
   struct preview_rectangle bounds = preview_window_rectangle(device->name_win);
@@ -297,8 +401,9 @@ static void write_preview_header(FILE *stream, const struct device_window *devic
     extend_preview_rectangle(&bounds, device->extra_info[i]);
   fputs("{\"bounds\":", stream);
   write_preview_rectangle(stream, bounds);
-  fprintf(stream, ",\"encoder_visible\":%s,\"decoder_visible\":%s,\"fields\":{",
-          device->enc_was_visible ? "true" : "false", device->dec_was_visible ? "true" : "false");
+  fprintf(stream, ",\"encoder_visible\":%s,\"decoder_visible\":%s,\"sriov_cells_per_row\":%u,\"fields\":{",
+          device->enc_was_visible ? "true" : "false", device->dec_was_visible ? "true" : "false",
+          device->sriov_block ? device->sriov_cells_per_row : 0);
   bool separator = false;
   for (unsigned i = 0; i < ARRAY_SIZE(fields); ++i) {
     if (!fields[i].window)
@@ -372,23 +477,23 @@ static char *capture_preview_report(const struct nvtop_interface *interface, uns
   // The settings describe the layout on screen. Setup edits not applied yet,
   // as long as it is open, are listed apart under "pending".
   const nvtop_interface_option *options = &interface->applied_options;
-  fprintf(stream,
-          "{\"version\":1,\"terminal\":{\"rows\":%d,\"cols\":%d},\"coordinates\":\"zero-based cells from top-left\","
-          "\"layout\":\"%s\",\"total_gpus\":%u,\"monitored_gpus\":%u,\"simulation_extra_rows\":%u,"
-          "\"extra_header_rows\":%u,\"dynamic_info\":%s,\"static_info\":%s,\"plot_style\":\"%s\","
-          "\"meter_style\":\"%s\",\"plot_left_to_right\":%s,\"processes_hidden\":%s,\"process_fields_mask\":%d,"
-          "\"headers_hidden\":%s,\"plots_hidden\":%s,\"legend_values\":%s,"
-          "\"devices\":[",
-          getmaxy(stdscr), getmaxx(stdscr), options->group_headers_with_plots ? "grouped" : "original",
-          interface->total_dev_count, interface->monitored_dev_count, simulation_extra_rows, interface->extra_info_rows,
-          options->has_gpu_info_bar ? "true" : "false", options->has_all_info_bar ? "true" : "false",
-          options->plot_style == nvtop_plot_style_braille ? "braille" : "legacy",
-          // Headers draw the meters with the current style, setup open or not
-          interface->options.meter_style == nvtop_meter_style_graphical ? "graphical" : "legacy",
-          options->plot_left_to_right ? "true" : "false", options->hide_processes_list ? "true" : "false",
-          options->process_fields_displayed, options->hide_device_headers ? "true" : "false",
-          options->hide_plots ? "true" : "false",
-          options->plot_legend_values ? "true" : "false");
+  fprintf(
+      stream,
+      "{\"version\":1,\"terminal\":{\"rows\":%d,\"cols\":%d},\"coordinates\":\"zero-based cells from top-left\","
+      "\"layout\":\"%s\",\"total_gpus\":%u,\"monitored_gpus\":%u,\"simulation_extra_rows\":%u,"
+      "\"extra_header_rows\":%u,\"sriov_header_rows\":%u,\"dynamic_info\":%s,\"static_info\":%s,\"plot_style\":\"%s\","
+      "\"meter_style\":\"%s\",\"plot_left_to_right\":%s,\"processes_hidden\":%s,\"process_fields_mask\":%d,"
+      "\"headers_hidden\":%s,\"plots_hidden\":%s,\"legend_values\":%s,"
+      "\"devices\":[",
+      getmaxy(stdscr), getmaxx(stdscr), options->group_headers_with_plots ? "grouped" : "original",
+      interface->total_dev_count, interface->monitored_dev_count, simulation_extra_rows, interface->extra_info_rows,
+      interface->sriov_rows, options->has_gpu_info_bar ? "true" : "false", options->has_all_info_bar ? "true" : "false",
+      options->plot_style == nvtop_plot_style_braille ? "braille" : "legacy",
+      // Headers draw the meters with the current style, setup open or not
+      interface->options.meter_style == nvtop_meter_style_graphical ? "graphical" : "legacy",
+      options->plot_left_to_right ? "true" : "false", options->hide_processes_list ? "true" : "false",
+      options->process_fields_displayed, options->hide_device_headers ? "true" : "false",
+      options->hide_plots ? "true" : "false", options->plot_legend_values ? "true" : "false");
   for (unsigned i = 0; i < interface->total_dev_count; ++i) {
     const nvtop_interface_gpu_opts *gpu = &options->gpu_specific_opts[i];
     bool monitored = i < interface->monitored_dev_count;
@@ -416,8 +521,25 @@ static char *capture_preview_report(const struct nvtop_interface *interface, uns
   }
   fputs("],\"processes\":", stream);
   write_preview_window(stream, interface->process.process_win);
+  // What the keys and the mouse select in the process list. The sort follows
+  // the options being edited, as the list does.
+  static const char *option_window_states[] = {"hidden", "kill", "sort", "filter"};
+  const struct process_window *process = &interface->process;
+  fprintf(stream,
+          ",\"process_list\":{\"selected_row\":%u,\"selected_pid\":%d,\"offset\":%u,\"rows\":%u,"
+          "\"sort_field\":%d,\"sort_descending\":%s,\"option_window\":\"%s\",\"option_row\":%u},"
+          "\"mouse_support\":%s,\"update_interval\":%d,\"meter_levels\":{\"yellow_from\":%u,\"red_from\":%u}",
+          process->selected_row, (int)process->selected_pid, process->offset, process->displayed_count,
+          interface->options.process_sort_count ? (int)interface->options.process_sort_fields[0] : -1,
+          interface->options.sort_descending_order ? "true" : "false",
+          option_window_states[process->option_window.state], process->option_window.selected_row,
+          interface->options.mouse_support ? "true" : "false", interface->options.update_interval,
+          interface->options.meter_levels.yellow_from, interface->options.meter_levels.red_from);
   write_pending_settings(stream, interface);
-  fprintf(stream, ",\"setup\":{\"visible\":%s,\"bounds\":", interface->setup_win.visible ? "true" : "false");
+  fprintf(stream, ",\"setup\":{\"visible\":%s,\"section\":%d,\"level\":%u,\"selected\":[%u,%u],\"bounds\":",
+          interface->setup_win.visible ? "true" : "false", (int)interface->setup_win.selected_section,
+          interface->setup_win.indentation_level, interface->setup_win.options_selected[0],
+          interface->setup_win.options_selected[1]);
   write_preview_window(stream, interface->setup_win.clean_space);
   fputs("},\"shortcuts\":", stream);
   write_preview_window(stream, interface->shortcut_window);
@@ -432,14 +554,17 @@ static char *capture_preview_report(const struct nvtop_interface *interface, uns
 
 int main(int argc, char **argv) {
   unsigned gpu_count = 4, metric_counts[MAX_CHARTS] = {2}, metric_count = 1, extra_rows = 0;
-  bool original_layout = false, hide_processes = false, hide_headers = false, hide_plots = false;
+  unsigned sriov_vfs[MAX_CHARTS] = {0}, sriov_vfs_count = 0;
+  bool original_layout = false, hide_processes = false, hide_headers = false, hide_plots = false, no_mouse = false;
   static const struct option options[] = {{"gpus", required_argument, NULL, 'g'},
                                           {"metrics", required_argument, NULL, 'm'},
                                           {"extra-rows", required_argument, NULL, 'e'},
+                                          {"sriov-vfs", required_argument, NULL, 'v'},
                                           {"legacy-layout", no_argument, NULL, 'l'},
                                           {"no-headers", no_argument, NULL, 'H'},
                                           {"no-plot", no_argument, NULL, 'p'},
                                           {"no-processes", no_argument, NULL, 'P'},
+                                          {"no-mouse", no_argument, NULL, 'M'},
                                           {"help", no_argument, NULL, 'h'},
                                           {NULL, 0, NULL, 0}};
   int option;
@@ -457,6 +582,10 @@ int main(int argc, char **argv) {
       if (!parse_unsigned(optarg, 0, 3, &extra_rows))
         goto invalid_arguments;
       break;
+    case 'v':
+      if (!parse_sriov_vfs(optarg, sriov_vfs, &sriov_vfs_count))
+        goto invalid_arguments;
+      break;
     case 'l':
       original_layout = true;
       break;
@@ -468,6 +597,9 @@ int main(int argc, char **argv) {
       break;
     case 'H': // --no-headers
       hide_headers = true;
+      break;
+    case 'M': // --no-mouse
+      no_mouse = true;
       break;
     case 'h':
       fputs(help, stdout);
@@ -501,6 +633,8 @@ int main(int argc, char **argv) {
   LIST_HEAD(unmonitored);
   for (unsigned i = 0; i < gpu_count; ++i) {
     initialize_simulated_gpu(&gpus[i], i, extra_rows);
+    if (i < sriov_vfs_count)
+      initialize_simulated_sriov(&gpus[i], i, sriov_vfs[i]);
     update_simulated_gpu(&gpus[i], i, 0.0);
     list_add_tail(&gpus[i].info.list, &monitored);
   }
@@ -513,6 +647,7 @@ int main(int argc, char **argv) {
   interface_options.hide_processes_list = hide_processes;
   interface_options.hide_device_headers = hide_headers;
   interface_options.hide_plots = hide_plots;
+  interface_options.mouse_support = !no_mouse;
   interface_options.process_fields_displayed = process_default_displayed_field();
   interface_options.has_gpu_info_bar = extra_rows > 0;
   interface_options.has_all_info_bar = extra_rows > 1;
@@ -558,34 +693,33 @@ int main(int argc, char **argv) {
     draw_gpu_info_ncurses(monitored_count, &monitored, interface);
     draw_preview_shortcuts(interface, monitored_count);
     int key = read_preview_key(&input_state, interval);
-    // Text input takes precedence over the preview's q, d and t shortcuts.
-    if (interface_is_typing_text(interface) && key != ERR && key != KEY_RESIZE) {
-      interface_key(key, interface);
-      continue;
-    }
-    if (key == 'd') {
-      dump_requested = true;
-      report = capture_preview_report(interface, extra_rows);
-      break;
-    }
-    if (key == 'q' || (key == KEY_F(10) && is_escape_for_quit(interface)) ||
-        (key == 27 && is_escape_for_quit(interface) && !interface_escape_clears_filter(interface)))
-      break;
+    // A click can stand for a key, then handled as typed or as a preview shortcut
+    key = interface_decode_key(key, interface);
     if (key == KEY_RESIZE) {
       // Refreshing after the signal handler's rebuild can queue another resize.
       // Avoid restoring cooked terminal input a second time as typing resumes.
       if (getbegy(interface->shortcut_window) != getmaxy(stdscr) - 1 ||
           getmaxx(interface->shortcut_window) != getmaxx(stdscr))
         update_window_size_to_terminal_size(interface);
-    } else if (key == 't' && !interface->setup_win.visible) {
-      interface->options.group_headers_with_plots = !interface->options.group_headers_with_plots;
-      update_window_size_to_terminal_size(interface);
-    } else if (key != ERR && key != KEY_F(9) && key != KEY_F(12)) {
-      // Simulated PIDs must never reach the signal menu.
-      interface_key(key, interface);
+      continue;
     }
+    if (!interface->help_visible && !interface_is_typing_text(interface)) {
+      if (key == 'd') {
+        dump_requested = true;
+        report = capture_preview_report(interface, extra_rows);
+        break;
+      }
+      if (key == 't' && !interface->setup_win.visible) {
+        interface->options.group_headers_with_plots = !interface->options.group_headers_with_plots;
+        update_window_size_to_terminal_size(interface);
+        continue;
+      }
+    }
+    // Simulated PIDs must never reach the signal menu
+    if (interface_dispatch_key(key, interface, 0) == interface_input_quit)
+      break;
   }
-  clean_ncurses(interface);
+  clean_ncurses(interface, false);
   free(gpus);
   if (dump_requested) {
     if (!report) {

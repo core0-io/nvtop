@@ -3,9 +3,32 @@
 // Deterministic devices for testing the real CLI, snapshot loop and filters.
 #include "nvtop/extract_gpuinfo_common.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+ssize_t __real_read(int fd, void *buffer, size_t size);
+ssize_t __wrap_read(int fd, void *buffer, size_t size);
+
+// Fail after the first read of this recording, which contains a complete
+// first update, so the replay has initialized its interface before the error.
+ssize_t __wrap_read(int fd, void *buffer, size_t size) {
+  const char *path = getenv("NVTOP_TEST_REPLAY_READ_ERROR");
+  static bool recording_read;
+  struct stat recording, input;
+  if (path && stat(path, &recording) == 0 && fstat(fd, &input) == 0 &&
+      recording.st_dev == input.st_dev && recording.st_ino == input.st_ino) {
+    if (recording_read) {
+      errno = EIO;
+      return -1;
+    }
+    recording_read = true;
+  }
+  return __real_read(fd, buffer, size);
+}
 
 static struct gpu_vendor vendor;
 static struct gpu_info devices[2];
@@ -39,12 +62,18 @@ static void populate_static(struct gpu_info *device) {
   SET_VALID(gpuinfo_device_name_valid, device->static_info.valid);
 }
 
-static void refresh_dynamic(struct gpu_info *device) { (void)device; }
+static void refresh_dynamic(struct gpu_info *device) {
+  (void)device;
+  static unsigned refreshes;
+  if (getenv("NVTOP_TEST_BACKEND_ERROR") && ++refreshes > 8)
+    gpuinfo_request_exit("Test backend failed");
+}
 
 static void refresh_processes(struct gpu_info *device) {
-  const enum gpu_process_type types[] = {gpu_process_graphical, gpu_process_compute, gpu_process_graphical_compute,
-                                         gpu_process_unknown,   gpu_process_compute, gpu_process_graphical,
-                                         gpu_process_unknown,   gpu_process_compute};
+  const enum gpu_process_type types[] = {
+      gpu_process_graphical, gpu_process_compute, gpu_process_graphical_compute,
+      gpu_process_unknown,   gpu_process_video,   (enum gpu_process_type)(gpu_process_graphical | gpu_process_video),
+      gpu_process_unknown,   gpu_process_idle};
   const char *users[] = {"root", "demo", "demo", "root", "root", "demon", NULL, "demo"};
   unsigned first = device == &devices[0] ? 0 : 4;
   memset(device->processes, 0, 4 * sizeof(*device->processes));

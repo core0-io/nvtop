@@ -68,6 +68,8 @@ enum gpuinfo_static_info_valid {
   gpuinfo_apple_slot_valid,
   gpuinfo_mpx_die_index_valid,
   gpuinfo_c2c_link_count_valid,
+  gpuinfo_nvlink_link_count_valid,
+  gpuinfo_nvlink_version_valid,
   gpuinfo_static_info_count,
 };
 
@@ -90,12 +92,17 @@ struct gpuinfo_static_info {
   unsigned temperature_mem_max_threshold;  // Device memory max operating temperature in degrees Celsius
   unsigned temperature_hotspot_slowdown_threshold; // Hotspot slowdown threshold in degrees Celsius
   unsigned n_shared_cores;
-  unsigned l2cache_size;
+  unsigned l2cache_size; // In bytes
   unsigned n_exec_engines;
   unsigned engine_count;
   bool c2c_attachment;     // Attached over NVLink-C2C instead of PCIe
   bool mem_temp_sensor;    // Reports a device memory temperature (mem_temp)
   unsigned c2c_link_count; // Number of NVLink-C2C links, 0 when unknown or none
+  // Valid when the device has NVLink: its active links, 0 when no bridge
+  // connects it
+  unsigned nvlink_link_count;
+  unsigned nvlink_version; // NVLink version (e.g. 3 for NVLink 3.0)
+  bool ecc_supported;      // Reports memory ECC error counts (ecc_corrected, ecc_uncorrected)
   bool integrated_graphics;
   enum gpuinfo_auxiliary_utilization auxiliary_utilization;
   bool encode_decode_shared; // Applies to the encode/decode auxiliary bars only
@@ -155,6 +162,11 @@ enum gpuinfo_dynamic_info_valid {
   gpuinfo_ecc_corrected_valid,
   gpuinfo_ecc_uncorrected_valid,
   gpuinfo_extra_clocks_valid,
+  gpuinfo_nvlink_rx_valid,
+  gpuinfo_nvlink_tx_valid,
+  gpuinfo_nvlink_flit_errors_valid,
+  gpuinfo_nvlink_crc_errors_valid,
+  gpuinfo_nvlink_ecc_errors_valid,
   gpuinfo_dynamic_info_count,
 };
 
@@ -201,6 +213,11 @@ struct gpuinfo_dynamic_info {
   unsigned int pcie_rx;               // PCIe throughput in KB/s, the memory throughput of AMD APUs
   unsigned int pcie_tx;               // PCIe throughput in KB/s, the memory throughput of AMD APUs
   unsigned int pcie_throughput;       // PCIe throughput of both directions in KB/s, when not reported apart
+  unsigned long long nvlink_rx;       // NVLink throughput over all the links in KiB/s
+  unsigned long long nvlink_tx;       // NVLink throughput over all the links in KiB/s
+  unsigned long long nvlink_flit_errors; // NVLink flit CRC errors over all the links since nvtop started
+  unsigned long long nvlink_crc_errors;  // NVLink data CRC errors over all the links since nvtop started
+  unsigned long long nvlink_ecc_errors;  // NVLink ECC data errors since nvtop started
   unsigned int fan_speed;             // Fan speed percentage
   unsigned int fan_rpm;               // Fan speed RPM
   unsigned int gpu_temp;              // GPU temperature °Celsius (die/edge sensor)
@@ -226,13 +243,39 @@ struct gpuinfo_memory_display {
   bool system_memory; // True for the system RAM fallback
 };
 
+// The work of a process: graphical, compute and video are bits that combine,
+// any of them or several. Idle is not a bit: a process that did no work.
 enum gpu_process_type {
-  gpu_process_unknown = 0,
+  gpu_process_unknown = 0, // The driver does not tell what the process does
   gpu_process_graphical = 1,
   gpu_process_compute = 2,
-  gpu_process_graphical_compute = 3,
-  gpu_process_type_count,
+  gpu_process_graphical_compute = gpu_process_graphical | gpu_process_compute,
+  gpu_process_video = 4, // Encoding or decoding
+  gpu_process_all_work = gpu_process_graphical | gpu_process_compute | gpu_process_video,
+  gpu_process_idle = 8, // Has the device open but no recorded engine work
 };
+
+// The work bits of a process of this type, none for idle or unknown
+static inline unsigned gpu_process_type_work(enum gpu_process_type type) {
+  return type <= gpu_process_all_work ? (unsigned)type : 0u;
+}
+
+// Whether a process of this type does this work: graphical, compute or video
+static inline bool gpu_process_type_includes(enum gpu_process_type type, enum gpu_process_type work) {
+  return gpu_process_type_work(type) & (unsigned)work;
+}
+
+// The type of a process made of two clients (or samples) of these types: the
+// work of both, else unknown over idle, as an unreadable client may have
+// done work.
+static inline enum gpu_process_type gpu_process_type_merge(enum gpu_process_type left, enum gpu_process_type right) {
+  unsigned work = gpu_process_type_work(left) | gpu_process_type_work(right);
+  if (work)
+    return (enum gpu_process_type)work;
+  if (left == gpu_process_unknown || right == gpu_process_unknown)
+    return gpu_process_unknown;
+  return gpu_process_idle;
+}
 
 #define SET_GPUINFO_PROCESS(structPtr, field, value) SET_VALUE(structPtr, field, value, gpuinfo_process_)
 #define RESET_GPUINFO_PROCESS(structPtr, field) INVALIDATE_VALUE(structPtr, field, gpuinfo_process_)
@@ -283,6 +326,9 @@ struct gpu_process {
   unsigned cpu_usage;
   unsigned long cpu_memory_virt;
   unsigned long cpu_memory_res;
+  // SR-IOV function the process runs on: 0 for the device itself (or its PF),
+  // N for VF N (see gpu_info.sriov_functions)
+  unsigned sriov_function;
   unsigned char valid[(gpuinfo_process_info_count + CHAR_BIT - 1) / CHAR_BIT];
 };
 
@@ -334,6 +380,20 @@ enum gpu_runtime_state {
 };
 
 #define PDEV_LEN 16
+
+// One SR-IOV function of a PF (see gpu_info.sriov_functions). A value is only
+// shown when its valid flag is set: the activity of a function needs counters
+// the PF may not expose, and the memory of a VF is only known when its driver
+// runs on the host. memory_valid means both the total and the used memory
+// are known; total_memory_valid, the total alone.
+struct gpu_sriov_function {
+  char pdev[PDEV_LEN];
+  char driver[16]; // Driver bound to the function (e.g. "xe", "vfio-pci"), empty if none
+  bool gpu_util_valid, encoder_valid, decoder_valid, memory_valid, total_memory_valid;
+  unsigned gpu_util_rate, encoder_rate, decoder_rate;
+  unsigned long long total_memory, used_memory;
+};
+
 struct gpu_info {
   struct list_head list;
   struct gpu_vendor *vendor;
@@ -347,14 +407,13 @@ struct gpu_info {
   struct gpu_process *processes;
   unsigned processes_array_size;
   char pdev[PDEV_LEN];
-  // SR-IOV identity, filled in by the backend. A virtual function (VF) sets
-  // sriov_vf, its 1-based index under its physical function (PF) and the PCI
-  // address of that PF. A PF with enabled VFs sets sriov_pf. The device name is
-  // left as the driver reports it; the interface adds the SR-IOV details.
-  bool sriov_pf;
-  bool sriov_vf;
-  unsigned sriov_vf_index;
-  char sriov_pf_pdev[PDEV_LEN];
+  // SR-IOV functions of a physical function (PF) with virtual functions (VFs)
+  // enabled, filled in by the backend: entry 0 is the PF's own work, entry N is
+  // VF N. The device itself reports the whole GPU. Its VFs are not devices of
+  // their own; their processes are listed with the PF's (see
+  // gpu_process.sriov_function). 0 and NULL for any other device.
+  unsigned sriov_function_count;
+  struct gpu_sriov_function *sriov_functions;
   // Set by the backend when this refresh measured gpu_util_rate for the whole
   // device (e.g. from hardware counters): the value is then kept as is rather
   // than raised to the sum of the processes, which can count the time of
@@ -368,6 +427,10 @@ struct gpu_info {
   bool device_reads_skipped;
   // Runtime PM state reported by the backend
   enum gpu_runtime_state runtime_state;
+  // Set for the devices read back from a snapshot, which have no backend to
+  // ask: what the backend would answer (see struct gpuinfo_imported). NULL for
+  // the devices of a backend.
+  struct gpuinfo_imported *imported;
 };
 
 // Short 3-character label for a processing unit (e.g. "GPU", "NPU")
@@ -425,41 +488,31 @@ inline unsigned busy_usage_from_time_usage_round(uint64_t current_use_ns, uint64
 
 unsigned nvtop_pcie_gen_from_link_speed(unsigned linkSpeed);
 
-// NVLink support
-#define NVTOP_NVLINK_MAX_LINKS 36
-
-struct nvlink_info {
-  unsigned num_links;                   // Number of NVLink links on this device
-  unsigned version;                     // NVLink version (e.g. 3 for NVLink 3.0)
-  bool supported;                       // NVLink is supported on this device
-  bool has_throughput;                  // Whether throughput data was available this cycle
-  unsigned long long aggregate_tx;      // Aggregate TX throughput across all links (KiB/s)
-  unsigned long long aggregate_rx;      // Aggregate RX throughput across all links (KiB/s)
-  unsigned long long total_errors;      // Cumulative-since-launch flit CRC errors across all links
-  unsigned long long total_corrections; // Cumulative-since-launch CRC data errors across all links
-  unsigned long long total_ecc_errors;  // Cumulative-since-launch ECC data errors across all links
+// What the vendor gives for a device read back from a snapshot
+// (gpu_info.imported)
+struct gpuinfo_imported {
+  char vendor_name[64]; // The name of the vendor, empty if unknown
+  enum gpu_processing_unit processing_unit;
+  // The device is not in the latest update: it has no readings, and its charts
+  // wait rather than record a sample
+  bool missing;
 };
 
-unsigned nvtop_get_nvlink_info(struct gpu_info *gpu_info, struct nvlink_info *nvlink_info);
+// The name of the vendor of a device, NULL if unknown
+static inline const char *gpuinfo_vendor_name(const struct gpu_info *gpu_info) {
+  if (gpu_info->imported)
+    return gpu_info->imported->vendor_name[0] ? gpu_info->imported->vendor_name : NULL;
+  return gpu_info->vendor ? gpu_info->vendor->name : NULL;
+}
 
-// Get display-ready NVLink flit CRC / CRC data / ECC counts from the per-device
-// persistent struct. Returns true if a baseline has been established at least once.
-bool nvtop_get_nvlink_error_counts(struct gpu_info *gpu_info, unsigned long long *out_errors,
-                                   unsigned long long *out_corrections, unsigned long long *out_ecc);
-
-// NVLink probe — call before initialize_curses to set layout mode
+// NVLink probe, from the static NVLink fields of each device: call before
+// initialize_curses so the layout only makes room for NVLink when a monitored
+// GPU has it
 bool nvtop_probe_nvlink_list(struct list_head *devices);
 
-// Reset per-GPU NVLink cache (probed flag, cached linkcount/version, cached info struct).
-// Call when the monitored device set changes so newly-monitored NVLink GPUs get probed fresh.
-void nvtop_reset_nvlink_cache(struct gpu_info *gpu_info);
-
-// Memory ECC support: returns true if the GPU exposes volatile ECC error counters
-// (professional/datacenter GPUs). Consumer GPUs report NVML_ERROR_NOT_SUPPORTED.
-bool nvtop_get_ecc_support(struct gpu_info *gpu_info);
-
-// ECC probe — call before initialize_curses so the layout only reserves room for
-// the ECC field when a monitored GPU actually supports ECC.
+// ECC probe, from the static ecc_supported of each device: call before
+// initialize_curses so the layout only reserves room for the ECC field when a
+// monitored GPU actually supports ECC.
 bool nvtop_probe_ecc_list(struct list_head *devices);
 
 // Memory temperature probe, from the static mem_temp_sensor of each device: call

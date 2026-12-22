@@ -14,6 +14,8 @@ static int snapshot2_test_sleep(const struct timespec *delay, struct timespec *r
 #define gpuinfo_init_info_extraction snapshot2_test_init
 #define nanosleep snapshot2_test_sleep
 #include "../src/nvtop.c"
+#include "../src/nvtop_monitor.c"
+#include "../src/nvtop_replay.c"
 #undef nanosleep
 #undef gpuinfo_init_info_extraction
 #undef main
@@ -75,7 +77,12 @@ static void processes(struct gpu_info *device) {
   }
   struct gpu_process *process = &device->processes[0];
   RESET_ALL(process->valid);
-  process->type = gpu_process_compute;
+  if (mode("video"))
+    process->type = gpu_process_graphical | gpu_process_video;
+  else if (mode("idle"))
+    process->type = gpu_process_idle;
+  else
+    process->type = gpu_process_compute;
   process->pid = getpid();
   SET_GPUINFO_PROCESS(process, gpu_usage, 7);
   SET_GPUINFO_PROCESS(process, encode_usage, 3);
@@ -99,6 +106,10 @@ static struct gpu_vendor test_vendor = {
 
 static bool snapshot2_test_init(unsigned *count, struct list_head *devices) {
   register_gpu_vendor(&test_vendor);
+  if (mode("no_gpu")) {
+    *count = 0;
+    return true;
+  }
   *count = 1;
   test_device.vendor = &test_vendor;
   list_add_tail(&test_device.list, devices);
@@ -130,6 +141,11 @@ int main(int argc, char **argv) {
   CHECK(!ferror(capture) && feof(capture));
   fclose(capture);
 
+  if (mode("no_gpu")) {
+    CHECK(result == EXIT_SUCCESS && starts == 0);
+    CHECK(strcmp(json, "No GPU to monitor.\n") == 0);
+    return EXIT_SUCCESS;
+  }
   CHECK(result == EXIT_SUCCESS && starts == 1 && stops == 1);
   // Two samples taken for the rates
   CHECK(elapsed_ms == 100);
@@ -155,7 +171,10 @@ int main(int argc, char **argv) {
   CHECK(strstr(json, "\"encoder_util\": 3,\n"));
   CHECK(strstr(json, "\"decoder_util\": 4,\n"));
   CHECK(strstr(json, "\"mem_used\": 1048576,\n"));
-  CHECK(strstr(json, "\"process_type\": \"compute\",\n"));
+  const char *expected_type = mode("video") ? "graphical_video" : mode("idle") ? "idle" : "compute";
+  char type_line[64];
+  snprintf(type_line, sizeof(type_line), "\"process_type\": \"%s\",\n", expected_type);
+  CHECK(strstr(json, type_line));
   char pid_line[64];
   snprintf(pid_line, sizeof(pid_line), "\"pid\": \"%d\"\n", (int)getpid());
   CHECK(strstr(json, pid_line));

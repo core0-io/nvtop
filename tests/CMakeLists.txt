@@ -22,7 +22,7 @@ function(add_mali_profiling_tests driver driver_upper test_prefix)
   target_link_libraries(${target} PRIVATE m ${CMAKE_DL_LIBS})
   add_sanitizers(${target})
   foreach(test_case states read_only read_only_enabled missing malformed read_failure enable_failure
-                   restore_failure reopen_failure interrupted multiple rejected)
+                   restore_failure reopen_failure interrupted multiple rejected fdinfo_types)
     add_test(NAME ${test_prefix}.${test_case} COMMAND ${target} ${test_case})
   endforeach()
 endfunction()
@@ -48,7 +48,8 @@ if (BUILD_TESTING AND INTEL_SUPPORT AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   )
   target_include_directories(intelTests PRIVATE ${PROJECT_SOURCE_DIR}/include ${Libdrm_INCLUDE_DIRS})
   target_compile_definitions(intelTests PRIVATE _GNU_SOURCE ${NVTOP_DEVICE_DISCOVERY_DEFINITION}
-    clock_gettime=intel_test_clock_gettime fopen=intel_test_fopen ioctl=intel_test_ioctl)
+    clock_gettime=intel_test_clock_gettime fopen=intel_test_fopen ioctl=intel_test_ioctl
+    nvtop_readlink=intel_test_readlink)
   if (HAS_REALLOCARRAY)
     target_compile_definitions(intelTests PRIVATE HAS_REALLOCARRAY)
   endif()
@@ -57,7 +58,9 @@ if (BUILD_TESTING AND INTEL_SUPPORT AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_sanitizers(intelTests)
   foreach (test_case suspending suspended unavailable_status shared_sleep shared_cooldown shared_memory_unavailable
                     resume_sampling cooldown_sampling unavailable_autosuspend decreasing_counters
-                    baseline_required busy_clients grace_process_values energy_long_pause display_active)
+                    baseline_required busy_clients grace_process_values energy_long_pause display_active
+                    sriov_discovery sriov_vf_memory sriov_vf_memory_from_processes sriov_function_load sriov_vf_processes
+                    fdinfo_types)
     add_test(NAME Intel.${test_case} COMMAND intelTests ${test_case})
   endforeach()
 
@@ -74,6 +77,45 @@ if (BUILD_TESTING AND INTEL_SUPPORT AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_sanitizers(intelDisplayTests)
   add_test(NAME Intel.display COMMAND intelDisplayTests)
   set_tests_properties(Intel.display PROPERTIES SKIP_RETURN_CODE 77)
+
+  add_executable(sriovInterfaceTests sriovInterfaceTests.c ${PROJECT_SOURCE_DIR}/src/extract_gpuinfo.c
+    ${PROJECT_SOURCE_DIR}/src/meter.c ${PROJECT_SOURCE_DIR}/src/get_process_info_linux.c ${PROJECT_SOURCE_DIR}/src/time.c
+    ${PROJECT_SOURCE_DIR}/src/interface_options.c)
+  target_include_directories(sriovInterfaceTests PRIVATE ${PROJECT_SOURCE_DIR}/include ${PROJECT_BINARY_DIR}/include)
+  target_compile_definitions(sriovInterfaceTests PRIVATE _GNU_SOURCE)
+  if (HAS_REALLOCARRAY)
+    target_compile_definitions(sriovInterfaceTests PRIVATE HAS_REALLOCARRAY)
+  endif()
+  set_property(TARGET sriovInterfaceTests PROPERTY C_STANDARD 11)
+  target_compile_options(sriovInterfaceTests PRIVATE -ffunction-sections -fdata-sections)
+  target_link_options(sriovInterfaceTests PRIVATE -Wl,--gc-sections)
+  target_link_libraries(sriovInterfaceTests PRIVATE ncurses m)
+  add_sanitizers(sriovInterfaceTests)
+  foreach (test_case tree_order flat_order filter_keeps_vfs tree_glyphs selection_over_vfs draw_rows draw_types
+                    device_row_like_header line_columns header_rows header_room sriov_memory_width draw_header_cells
+                    process_memory_of_vf pf_memory_counts_vf_quotas)
+    add_test(NAME SriovInterface.${test_case} COMMAND sriovInterfaceTests ${test_case})
+  endforeach()
+endif()
+
+if(BUILD_TESTING AND V3D_SUPPORT AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(v3dTests v3dTests.c
+    ${PROJECT_SOURCE_DIR}/src/extract_gpuinfo_v3d_utils.c
+    ${PROJECT_SOURCE_DIR}/src/device_discovery_linux.c
+    ${PROJECT_SOURCE_DIR}/src/extract_gpuinfo.c
+    ${PROJECT_SOURCE_DIR}/src/extract_processinfo_fdinfo.c
+    ${PROJECT_SOURCE_DIR}/src/get_process_info_linux.c
+    ${PROJECT_SOURCE_DIR}/src/pcie_utilization.c
+    ${PROJECT_SOURCE_DIR}/src/time.c)
+  target_include_directories(v3dTests PRIVATE ${PROJECT_SOURCE_DIR}/include)
+  target_compile_definitions(v3dTests PRIVATE _GNU_SOURCE ${NVTOP_DEVICE_DISCOVERY_DEFINITION})
+  if(HAS_REALLOCARRAY)
+    target_compile_definitions(v3dTests PRIVATE HAS_REALLOCARRAY)
+  endif()
+  set_property(TARGET v3dTests PROPERTY C_STANDARD 11)
+  target_link_libraries(v3dTests PRIVATE m ${CMAKE_DL_LIBS} ${NVTOP_DEVICE_DISCOVERY_LIBRARY})
+  add_sanitizers(v3dTests)
+  add_test(NAME V3d.fdinfo_types COMMAND v3dTests)
 endif()
 
 if(BUILD_TESTING AND NVTOP_BUILD_LAYOUT_PREVIEW AND UNIX)
@@ -100,7 +142,9 @@ if(BUILD_TESTING AND NVTOP_BUILD_LAYOUT_PREVIEW AND UNIX)
 
       # Run nvtop's actual CLI and snapshot loop against deterministic devices.
       add_executable(processFilterCliTests processFilterCliFixture.c
-        ${PROJECT_SOURCE_DIR}/src/nvtop.c ${PROJECT_SOURCE_DIR}/src/info_messages_linux.c
+        ${PROJECT_SOURCE_DIR}/src/nvtop.c ${PROJECT_SOURCE_DIR}/src/nvtop_monitor.c
+        ${PROJECT_SOURCE_DIR}/src/nvtop_replay.c
+        ${PROJECT_SOURCE_DIR}/src/json/snapshot_reader.c ${PROJECT_SOURCE_DIR}/src/json/cJSON.c
         ${interface_runtime_sources})
       target_include_directories(processFilterCliTests PRIVATE
         ${PROJECT_SOURCE_DIR}/include ${PROJECT_BINARY_DIR}/include)
@@ -110,10 +154,11 @@ if(BUILD_TESTING AND NVTOP_BUILD_LAYOUT_PREVIEW AND UNIX)
       endif()
       set_property(TARGET processFilterCliTests PROPERTY C_STANDARD 11)
       target_link_libraries(processFilterCliTests PRIVATE ncurses m ${CMAKE_DL_LIBS})
+      target_link_options(processFilterCliTests PRIVATE "-Wl,--wrap=read")
       add_sanitizers(processFilterCliTests)
       add_test(NAME ProcessFilterCLI COMMAND ${Python3_EXECUTABLE}
         ${CMAKE_CURRENT_SOURCE_DIR}/processFilterCliTests.py $<TARGET_FILE:processFilterCliTests>)
-      set_tests_properties(ProcessFilterCLI PROPERTIES TIMEOUT 30)
+      set_tests_properties(ProcessFilterCLI PROPERTIES TIMEOUT 90)
     endif()
     add_test(NAME LayoutPreview
       COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/layoutPreviewTests.py
@@ -125,7 +170,12 @@ endif()
 # accelerator hardware, an SDK service, or wall-clock startup delays.
 if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_executable(snapshotTests snapshotTests.c
+    ${PROJECT_SOURCE_DIR}/src/json/snapshot_reader.c
+    ${PROJECT_SOURCE_DIR}/src/json/cJSON.c
     ${PROJECT_SOURCE_DIR}/src/interface.c
+    ${PROJECT_SOURCE_DIR}/src/process_filter.c
+    ${PROJECT_SOURCE_DIR}/src/hostname.c
+    ${PROJECT_SOURCE_DIR}/src/json/snapshot_writer.c
     ${PROJECT_SOURCE_DIR}/src/interface_v2.c
     ${PROJECT_SOURCE_DIR}/src/interface_layout_selection.c
     ${PROJECT_SOURCE_DIR}/src/interface_options.c
@@ -134,8 +184,6 @@ if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     ${PROJECT_SOURCE_DIR}/src/extract_gpuinfo.c
     ${PROJECT_SOURCE_DIR}/src/extract_processinfo_fdinfo.c
     ${PROJECT_SOURCE_DIR}/src/get_process_info_linux.c
-    ${PROJECT_SOURCE_DIR}/src/info_messages_linux.c
-    ${PROJECT_SOURCE_DIR}/src/nvlink_nvidia_disabled.c
     ${PROJECT_SOURCE_DIR}/src/pcie_utilization.c
     ${PROJECT_SOURCE_DIR}/src/time.c
     ${PROJECT_SOURCE_DIR}/src/plot.c
@@ -149,7 +197,7 @@ if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set_property(TARGET snapshotTests PROPERTY C_STANDARD 11)
   target_link_libraries(snapshotTests PRIVATE ncurses m ${CMAKE_DL_LIBS})
   add_sanitizers(snapshotTests)
-  foreach(test_case ready dual idle missing partial video shared loop logging logging_loop)
+  foreach(test_case ready dual idle missing partial video shared sriov loop logging logging_loop none clock hidden_host)
     add_test(NAME Snapshot.${test_case} COMMAND snapshotTests ${test_case})
   endforeach()
 
@@ -164,8 +212,81 @@ if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set_property(TARGET snapshot2Tests PROPERTY C_STANDARD 11)
   target_link_libraries(snapshot2Tests PRIVATE ncurses m ${CMAKE_DL_LIBS})
   add_sanitizers(snapshot2Tests)
-  foreach(test_case no_power_limit power_limit)
+  foreach(test_case no_power_limit power_limit video idle no_gpu)
     add_test(NAME Snapshot2.${test_case} COMMAND snapshot2Tests ${test_case})
+  endforeach()
+
+  # Reading the snapshots back: framing a stream of them, and parsing what
+  # print_snapshot writes
+  add_executable(snapshotReaderTests snapshotReaderTests.c
+    ${PROJECT_SOURCE_DIR}/src/json/snapshot_reader.c
+    ${PROJECT_SOURCE_DIR}/src/json/cJSON.c
+    ${PROJECT_SOURCE_DIR}/src/interface.c
+    ${PROJECT_SOURCE_DIR}/src/process_filter.c
+    ${PROJECT_SOURCE_DIR}/src/hostname.c
+    ${PROJECT_SOURCE_DIR}/src/json/snapshot_writer.c
+    ${PROJECT_SOURCE_DIR}/src/interface_v2.c
+    ${PROJECT_SOURCE_DIR}/src/interface_layout_selection.c
+    ${PROJECT_SOURCE_DIR}/src/interface_options.c
+    ${PROJECT_SOURCE_DIR}/src/interface_setup_win.c
+    ${PROJECT_SOURCE_DIR}/src/interface_ring_buffer.c
+    ${PROJECT_SOURCE_DIR}/src/extract_gpuinfo.c
+    ${PROJECT_SOURCE_DIR}/src/extract_processinfo_fdinfo.c
+    ${PROJECT_SOURCE_DIR}/src/get_process_info_linux.c
+    ${PROJECT_SOURCE_DIR}/src/pcie_utilization.c
+    ${PROJECT_SOURCE_DIR}/src/time.c
+    ${PROJECT_SOURCE_DIR}/src/plot.c
+    ${PROJECT_SOURCE_DIR}/src/meter.c
+    ${PROJECT_SOURCE_DIR}/src/ini.c)
+  target_include_directories(snapshotReaderTests PRIVATE ${PROJECT_SOURCE_DIR}/include ${PROJECT_BINARY_DIR}/include)
+  target_compile_definitions(snapshotReaderTests PRIVATE _GNU_SOURCE)
+  if(HAS_REALLOCARRAY)
+    target_compile_definitions(snapshotReaderTests PRIVATE HAS_REALLOCARRAY)
+  endif()
+  set_property(TARGET snapshotReaderTests PROPERTY C_STANDARD 11)
+  target_link_libraries(snapshotReaderTests PRIVATE ncurses m ${CMAKE_DL_LIBS})
+  add_sanitizers(snapshotReaderTests)
+  foreach(test_case framer_pieces framer_updates framer_too_large parse_limits parse_invalid parse_format parse_time
+                    parse_unexpected parse_nulls parse_units parse_no_processes parse_control_characters roundtrip
+                    roundtrip_no_host roundtrip_types)
+    add_test(NAME SnapshotReader.${test_case} COMMAND snapshotReaderTests ${test_case})
+  endforeach()
+
+  # The replay mode without a terminal: matching the devices of the updates,
+  # and taking the updates from a pipe or a file
+  add_executable(replayTests replayTests.c
+    ${PROJECT_SOURCE_DIR}/src/json/snapshot_reader.c
+    ${PROJECT_SOURCE_DIR}/src/json/cJSON.c
+    ${PROJECT_SOURCE_DIR}/src/interface.c
+    ${PROJECT_SOURCE_DIR}/src/process_filter.c
+    ${PROJECT_SOURCE_DIR}/src/hostname.c
+    ${PROJECT_SOURCE_DIR}/src/json/snapshot_writer.c
+    ${PROJECT_SOURCE_DIR}/src/interface_v2.c
+    ${PROJECT_SOURCE_DIR}/src/interface_layout_selection.c
+    ${PROJECT_SOURCE_DIR}/src/interface_options.c
+    ${PROJECT_SOURCE_DIR}/src/interface_setup_win.c
+    ${PROJECT_SOURCE_DIR}/src/interface_ring_buffer.c
+    ${PROJECT_SOURCE_DIR}/src/extract_gpuinfo.c
+    ${PROJECT_SOURCE_DIR}/src/extract_processinfo_fdinfo.c
+    ${PROJECT_SOURCE_DIR}/src/get_process_info_linux.c
+    ${PROJECT_SOURCE_DIR}/src/pcie_utilization.c
+    ${PROJECT_SOURCE_DIR}/src/time.c
+    ${PROJECT_SOURCE_DIR}/src/plot.c
+    ${PROJECT_SOURCE_DIR}/src/meter.c
+    ${PROJECT_SOURCE_DIR}/src/ini.c)
+  target_include_directories(replayTests PRIVATE ${PROJECT_SOURCE_DIR}/include ${PROJECT_BINARY_DIR}/include)
+  target_compile_definitions(replayTests PRIVATE _GNU_SOURCE)
+  if(HAS_REALLOCARRAY)
+    target_compile_definitions(replayTests PRIVATE HAS_REALLOCARRAY)
+  endif()
+  set_property(TARGET replayTests PROPERTY C_STANDARD 11)
+  target_link_libraries(replayTests PRIVATE ncurses m ${CMAKE_DL_LIBS})
+  # Records the label of the shortcut bar that the replay sets
+  target_link_options(replayTests PRIVATE "-Wl,--wrap=interface_set_shortcut_bar_label")
+  add_sanitizers(replayTests)
+  foreach(test_case match_order missing_and_extra match_position wait_first_update busy_pipe file_updates pace pace_gap pace_live
+                    local_options join join_without_pci join_other_machine label faster_stream)
+    add_test(NAME Replay.${test_case} COMMAND replayTests ${test_case})
   endforeach()
 endif()
 
@@ -242,7 +363,9 @@ if (BUILD_TESTING AND NVIDIA_SUPPORT AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     ${PROJECT_SOURCE_DIR}/src/time.c
   )
   target_include_directories(nvidiaTests PRIVATE ${PROJECT_SOURCE_DIR}/include)
-  target_compile_definitions(nvidiaTests PRIVATE _GNU_SOURCE)
+  # The NVIDIA backend leaves the GPU of nvgpu to the Tegra backend; the test
+  # also covers a build without it.
+  target_compile_definitions(nvidiaTests PRIVATE _GNU_SOURCE TEGRA_SUPPORT)
   if (HAS_REALLOCARRAY)
     target_compile_definitions(nvidiaTests PRIVATE HAS_REALLOCARRAY)
   endif()
@@ -256,7 +379,8 @@ if (BUILD_TESTING AND NVIDIA_SUPPORT AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
                     memory_probes pcie_preserved uma_idle frozen_process_memory
                     utilization_probe_not_found utilization_buffered_not_found utilization_samples
                     multi_fan_max multi_fan_legacy_fallback fan_count_zero
-                    hotspot_temp hotspot_temp_unavailable mem_temp_field_types)
+                    hotspot_temp hotspot_temp_unavailable mem_temp_field_types
+                    nvgpu_duplicate)
     add_test(NAME Nvidia.${test_case} COMMAND nvidiaTests ${test_case})
   endforeach()
 endif()
@@ -503,6 +627,32 @@ if(BUILD_TESTING AND AMD_NPU_SUPPORT)
   endforeach()
 endif()
 
+# The Tegra tests read fixture files and a copy of the sysfs files of a Jetson, and need no Tegra.
+if(BUILD_TESTING AND TEGRA_SUPPORT AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(tegraTests
+    tegraTests.c
+    ${PROJECT_SOURCE_DIR}/src/extract_gpuinfo.c
+    ${PROJECT_SOURCE_DIR}/src/extract_processinfo_fdinfo.c
+    ${PROJECT_SOURCE_DIR}/src/get_process_info_linux.c
+    ${PROJECT_SOURCE_DIR}/src/time.c
+  )
+  target_include_directories(tegraTests PRIVATE ${PROJECT_SOURCE_DIR}/include)
+  target_compile_definitions(tegraTests PRIVATE _GNU_SOURCE
+    TEGRA_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tegra")
+  if (HAS_REALLOCARRAY)
+    target_compile_definitions(tegraTests PRIVATE HAS_REALLOCARRAY)
+  endif()
+  set_property(TARGET tegraTests PROPERTY C_STANDARD 11)
+  find_package(Threads REQUIRED)
+  target_link_libraries(tegraTests PRIVATE m Threads::Threads ${CMAKE_DL_LIBS})
+  add_sanitizers(tegraTests)
+  foreach (test_case nvmap_clients nvmap_incomplete nvmap_stale_pid nvmap_client_line device_root device_user
+                    memory_clock pid_namespace gpu_counters counters_long_refresh counters_thread video_engines sampler_thread sampler_blocked
+                    device_unreadable trip_points sensors_renumbered device_other power_rail)
+    add_test(NAME Tegra.${test_case} COMMAND tegraTests ${test_case})
+  endforeach()
+endif()
+
 # The PCIe link lookup, checked on the PCI devices of the machine running the tests.
 if(BUILD_TESTING AND NVTOP_DEVICE_DISCOVERY_LIBRARY)
   add_executable(pcieLinkTests pcieLinkTests.c ${PROJECT_SOURCE_DIR}/src/device_discovery_linux.c)
@@ -515,23 +665,27 @@ if(BUILD_TESTING AND NVTOP_DEVICE_DISCOVERY_LIBRARY)
   set_tests_properties(PcieLink.sysfs PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
-# The amdgpu tests decode gpu_metrics tables and need no AMD GPU.
-if(BUILD_TESTING AND AMDGPU_SUPPORT)
+# The amdgpu tests decode gpu_metrics and fdinfo without an AMD GPU.
+if(BUILD_TESTING AND AMDGPU_SUPPORT AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  find_package(Libdrm REQUIRED)
   add_executable(amdgpuTests
     amdgpuTests.c
+    ${PROJECT_SOURCE_DIR}/src/extract_gpuinfo_amdgpu_utils.c
+    ${PROJECT_SOURCE_DIR}/src/device_discovery_linux.c
+    ${PROJECT_SOURCE_DIR}/src/pcie_utilization.c
     ${PROJECT_SOURCE_DIR}/src/extract_gpuinfo_amdgpu_metrics.c
     ${PROJECT_SOURCE_DIR}/src/extract_gpuinfo.c
     ${PROJECT_SOURCE_DIR}/src/extract_processinfo_fdinfo.c
     ${PROJECT_SOURCE_DIR}/src/get_process_info_linux.c
     ${PROJECT_SOURCE_DIR}/src/time.c
   )
-  target_include_directories(amdgpuTests PRIVATE ${PROJECT_SOURCE_DIR}/include)
-  target_compile_definitions(amdgpuTests PRIVATE _GNU_SOURCE)
+  target_include_directories(amdgpuTests PRIVATE ${PROJECT_SOURCE_DIR}/include ${Libdrm_INCLUDE_DIRS})
+  target_compile_definitions(amdgpuTests PRIVATE _GNU_SOURCE ${NVTOP_DEVICE_DISCOVERY_DEFINITION})
   if (HAS_REALLOCARRAY)
     target_compile_definitions(amdgpuTests PRIVATE HAS_REALLOCARRAY)
   endif()
   set_property(TARGET amdgpuTests PROPERTY C_STANDARD 11)
-  target_link_libraries(amdgpuTests PRIVATE m ${CMAKE_DL_LIBS})
+  target_link_libraries(amdgpuTests PRIVATE m ${CMAKE_DL_LIBS} ${NVTOP_DEVICE_DISCOVERY_LIBRARY})
   add_sanitizers(amdgpuTests)
   foreach (test_case metrics_navi31_passthrough metrics_speeds metrics_v1_0_layout metrics_v1_0_x86_32_layout
                     metrics_unreported metrics_other_tables metrics_truncated metrics_v1_5_to_v1_8
@@ -539,9 +693,40 @@ if(BUILD_TESTING AND AMDGPU_SUPPORT)
                     metrics_video_v1_3 metrics_video_v1_5 metrics_video_v1_7_v1_8 metrics_video_v1_9 metrics_video_apu
                     metrics_pcie_bandwidth_fixed metrics_pcie_bandwidth_v1_9
                     metrics_clocks_dgpu metrics_clocks_mi300 metrics_clocks_apu metrics_gfx_power
-                    metrics_dram_throughput metrics_npu)
+                    metrics_dram_throughput metrics_npu fdinfo_types kfd_types)
     add_test(NAME Amdgpu.${test_case} COMMAND amdgpuTests ${test_case})
   endforeach()
+endif()
+
+if(BUILD_TESTING AND NVTOP_AGGREGATOR_BUILT)
+  add_executable(aggregatorTests aggregatorTests.cpp ${nvtop_aggregator_core_sources})
+  target_include_directories(aggregatorTests PRIVATE ${PROJECT_SOURCE_DIR}/include ${PROJECT_BINARY_DIR}/include)
+  target_compile_definitions(aggregatorTests PRIVATE _GNU_SOURCE)
+  if(HAS_REALLOCARRAY)
+    target_compile_definitions(aggregatorTests PRIVATE HAS_REALLOCARRAY)
+  endif()
+  set_property(TARGET aggregatorTests PROPERTY C_STANDARD 11)
+  target_compile_features(aggregatorTests PRIVATE cxx_std_17)
+  target_link_libraries(aggregatorTests PRIVATE Threads::Threads m)
+  add_sanitizers(aggregatorTests)
+  foreach(test_case triple_buffer triple_buffer_threads label clear_readings merge merge_too_long)
+    add_test(NAME Aggregator.${test_case} COMMAND aggregatorTests ${test_case})
+  endforeach()
+
+  # The program against fake sources: naming, failures, restarts and its end,
+  # and nvtop --replay showing what it writes
+  find_package(Python3 COMPONENTS Interpreter QUIET)
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME Aggregator.sources
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/aggregatorTests.py $<TARGET_FILE:nvtop-aggregate>)
+    set_tests_properties(Aggregator.sources PROPERTIES TIMEOUT 120)
+    # On its own, so that what it shows is reported whatever the time the
+    # others take
+    add_test(NAME Aggregator.replay
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/aggregatorTests.py $<TARGET_FILE:nvtop-aggregate>
+      --nvtop $<TARGET_FILE:nvtop> AggregatorTests.test_replay_shows_the_sources)
+    set_tests_properties(Aggregator.replay PROPERTIES TIMEOUT 60)
+  endif()
 endif()
 
 # The test target only runs the test programs. check builds the ones of this
@@ -558,5 +743,9 @@ if (BUILD_TESTING)
   # The layout preview tests run the preview, which is built in src/
   if (TARGET nvtop-layout-preview)
     add_dependencies(check nvtop-layout-preview)
+  endif()
+  # The aggregator tests run the program, which is built in src/
+  if (TARGET nvtop-aggregate)
+    add_dependencies(check nvtop-aggregate)
   endif()
 endif()

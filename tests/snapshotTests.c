@@ -13,6 +13,8 @@ static int snapshot_test_sleep(const struct timespec *delay, struct timespec *re
 #define gpuinfo_init_info_extraction snapshot_test_init
 #define nanosleep snapshot_test_sleep
 #include "../src/nvtop.c"
+#include "../src/nvtop_monitor.c"
+#include "../src/nvtop_replay.c"
 #undef nanosleep
 #undef gpuinfo_init_info_extraction
 #undef main
@@ -33,6 +35,11 @@ static bool sampling;
 static bool mode(const char *name) { return strcmp(test_case, name) == 0; }
 static bool continuous(void) { return mode("loop") || mode("logging_loop"); }
 static bool logging(void) { return mode("logging") || mode("logging_loop"); }
+// A PF with two VFs, sharing its video engines like Intel GPUs
+static bool sriov(void) { return mode("sriov"); }
+static bool shared_video(void) { return mode("shared") || sriov(); }
+static bool video(void) { return mode("video") || shared_video(); }
+static struct gpu_sriov_function test_functions[3];
 
 static void backend_log(const char *message) {
   if (logging())
@@ -61,9 +68,9 @@ static void static_info(struct gpu_info *device) {
   device->static_info.auxiliary_utilization = gpuinfo_auxiliary_utilization_hvx_hmx;
   // Compute bars take precedence over this flag and unrelated video counters.
   device->static_info.encode_decode_shared = true;
-  if (mode("video") || mode("shared")) {
+  if (video()) {
     device->static_info.auxiliary_utilization = gpuinfo_auxiliary_utilization_encode_decode;
-    device->static_info.encode_decode_shared = mode("shared");
+    device->static_info.encode_decode_shared = shared_video();
   }
 }
 
@@ -77,7 +84,10 @@ static void refresh_device(struct gpu_info *device) {
   SET_GPUINFO_DYNAMIC(dynamic, free_memory, (16ULL << 30) - (160ULL << 20));
   SET_GPUINFO_DYNAMIC(dynamic, encoder_rate, 16);
   SET_GPUINFO_DYNAMIC(dynamic, decoder_rate, 27);
-  if (mode("video") || mode("shared")) {
+  // A vendor clock name that JSON has to escape
+  if (mode("clock"))
+    gpuinfo_add_extra_clock(dynamic, "a\"b", 900, false);
+  if (video()) {
     SET_GPUINFO_DYNAMIC(dynamic, gpu_util_rate, 45);
     return;
   }
@@ -124,11 +134,31 @@ static bool snapshot_test_init(unsigned *count, struct list_head *devices) {
       return false;
   }
   register_gpu_vendor(&test_vendor);
-  num_devices = mode("dual") ? 2 : 1;
+  num_devices = mode("none") || mode("hidden_host") ? 0 : mode("dual") ? 2 : 1;
   *count = num_devices;
   for (unsigned i = 0; i < num_devices; ++i) {
     test_devices[i].vendor = &test_vendor;
     list_add_tail(&test_devices[i].list, devices);
+  }
+  if (sriov()) {
+    // The PF's own work, a VF driven by xe on the host and a VF passed to a VM
+    test_functions[0] = (struct gpu_sriov_function){
+        .pdev = "0000:03:00.0", .driver = "xe", .gpu_util_valid = true, .gpu_util_rate = 12};
+    test_functions[1] = (struct gpu_sriov_function){.pdev = "0000:03:00.1",
+                                                    .driver = "xe",
+                                                    .gpu_util_valid = true,
+                                                    .gpu_util_rate = 23,
+                                                    .decoder_valid = true,
+                                                    .decoder_rate = 4,
+                                                    .memory_valid = true,
+                                                    .total_memory_valid = true,
+                                                    .total_memory = 4ULL << 30,
+                                                    .used_memory = 1ULL << 30};
+    // Of the VF passed to a VM, only the size of its quota is known
+    test_functions[2] = (struct gpu_sriov_function){
+        .pdev = "0000:03:00.2", .driver = "vfio-pci", .total_memory_valid = true, .total_memory = 2ULL << 30};
+    test_devices[0].sriov_function_count = 3;
+    test_devices[0].sriov_functions = test_functions;
   }
   return true;
 }
@@ -154,6 +184,16 @@ int main(int argc, char **argv) {
   int original_stderr = dup(STDERR_FILENO);
   CHECK(original_stdout >= 0 && dup2(fileno(capture), STDOUT_FILENO) >= 0);
   CHECK(original_stderr >= 0 && dup2(fileno(diagnostics), STDERR_FILENO) >= 0);
+  // The host written is NVTOP_HOSTNAME. Set empty, it names nothing: the
+  // host name is written.
+  CHECK(setenv("NVTOP_HOSTNAME", mode("hidden_host") ? "" : "snapshot-host", 1) == 0);
+  char host[300] = "\n \"host\": \"snapshot-host\",\n";
+  if (mode("hidden_host")) {
+    char name[256];
+    CHECK(gethostname(name, sizeof(name)) == 0);
+    name[sizeof(name) - 1] = '\0';
+    snprintf(host, sizeof(host), "\n \"host\": \"%s\",\n", name);
+  }
   char *args[] = {"nvtop", continuous() ? "-l" : "-s", "-P", NULL};
   int result = nvtop_snapshot_main(3, args);
   fflush(stdout);
@@ -173,6 +213,30 @@ int main(int argc, char **argv) {
   CHECK(!ferror(diagnostics) && feof(diagnostics));
   fclose(diagnostics);
   CHECK(!strstr(json, "SDK "));
+  // The times, then the host written
+  const char *header = strstr(json, "{\n \"nvtop_snapshot_format_version\": 1,\n \"time\": ");
+  CHECK(header);
+  unsigned long long written_time, unix_time;
+  int header_length = 0;
+  CHECK(sscanf(header, "{\n \"nvtop_snapshot_format_version\": 1,\n \"time\": %llu,\n \"unix_time\": %llu,%n",
+               &written_time, &unix_time, &header_length) == 2 &&
+        header_length > 0);
+  unsigned long long now = (unsigned long long)time(NULL) * 1000;
+  CHECK(unix_time + 60000 > now && unix_time < now + 60000);
+  // How often -l writes, 0.1 s without -d. -s writes once.
+  static const char interval[] = "\n \"update_interval\": 100,";
+  bool has_interval = strncmp(header + header_length, interval, sizeof(interval) - 1) == 0;
+  CHECK(has_interval == continuous());
+  if (has_interval)
+    header_length += (int)sizeof(interval) - 1;
+  CHECK(strncmp(header + header_length, host, strlen(host)) == 0);
+  // Without devices, the output stays valid JSON and the message goes to stderr
+  if (mode("none") || mode("hidden_host")) {
+    static const char empty[] = " \"devices\": []\n}\n";
+    CHECK(result == EXIT_SUCCESS && header == json && strcmp(header + header_length + strlen(host), empty) == 0);
+    CHECK(strstr(diagnostic_text, "No GPU to monitor."));
+    return EXIT_SUCCESS;
+  }
   if (logging()) {
     CHECK(strstr(diagnostic_text, "SDK initialization diagnostic"));
     CHECK(strstr(diagnostic_text, "SDK descriptor diagnostic"));
@@ -180,33 +244,59 @@ int main(int argc, char **argv) {
     CHECK(strstr(diagnostic_text, "SDK shutdown diagnostic"));
   }
   CHECK(result == EXIT_SUCCESS && starts == num_devices && stops == num_devices);
-  CHECK(strstr(json, "\"mem_util\": \"1%\""));
-  if (mode("video") || mode("shared")) {
+  CHECK(strstr(json, "\"mem_util\": 1,"));
+  // What the interface takes from the vendor, and the static info it lays out with
+  CHECK(strstr(json, "\"vendor\": \"Snapshot fixture\",\n") && strstr(json, "\"processing_unit\": \"NPU\",\n"));
+  CHECK(strstr(json, "\"memory_shared_with_host\": false,\n") && strstr(json, "\"mem_temp_sensor\": false,\n"));
+  CHECK(strstr(json, "\"ecc_supported\": false") && !strstr(json, "\"nvlink_") && !strstr(json, "secondary_clocks"));
+  CHECK(strstr(json, video() ? "\"auxiliary_utilization\": \"encode_decode\",\n"
+                             : "\"auxiliary_utilization\": \"hvx_hmx\",\n"));
+  if (video()) {
     CHECK(elapsed_ms == 100 && !strstr(json, "\"hvx\"") && !strstr(json, "\"hmx\""));
-    CHECK(strstr(json, "\"gpu_util\": \"45%\""));
-    if (mode("shared")) {
-      CHECK(strstr(json, "\"encode_decode\": \"27%\""));
+    CHECK(strstr(json, "\"gpu_util\": 45,"));
+    if (sriov()) {
+      CHECK(strstr(json, "{\"function\": 0, \"kind\": \"pf\", \"pci\": \"0000:03:00.0\", \"driver\": \"xe\", "
+                         "\"gpu_util\": 12},"));
+      CHECK(strstr(json, "{\"function\": 1, \"kind\": \"vf\", \"pci\": \"0000:03:00.1\", \"driver\": \"xe\", "
+                         "\"gpu_util\": 23, \"encode_decode\": 4, \"mem_total\": 4294967296, "
+                         "\"mem_used\": 1073741824},"));
+      CHECK(strstr(json, "{\"function\": 2, \"kind\": \"vf\", \"pci\": \"0000:03:00.2\", \"driver\": \"vfio-pci\", "
+                         "\"mem_total\": 2147483648}\n"));
+    } else {
+      CHECK(!strstr(json, "sriov"));
+    }
+    if (shared_video()) {
+      CHECK(strstr(json, "\"encode_decode\": 27,"));
       CHECK(!strstr(json, "\"encode\"") && !strstr(json, "\"decode\""));
     } else {
-      CHECK(strstr(json, "\"encode\": \"16%\"") && strstr(json, "\"decode\": \"27%\""));
+      CHECK(strstr(json, "\"encode\": 16,") && strstr(json, "\"decode\": 27,"));
     }
   } else {
     CHECK(!strstr(json, "\"encode\"") && !strstr(json, "\"decode\""));
     CHECK(!strstr(json, "\"encode_decode\"") && !strstr(json, "busiest_engine"));
     if (mode("missing") || mode("partial")) {
-      CHECK(strstr(json, "\"gpu_util\": null") && strstr(json, "\"hmx\": null"));
-      CHECK(strstr(json, mode("partial") ? "\"hvx\": \"41%\"" : "\"hvx\": null"));
+      // The readings the device does not report are left out
+      CHECK(!strstr(json, "\"gpu_util\"") && !strstr(json, "\"hmx\"") && !strstr(json, "null"));
+      CHECK(mode("partial") ? strstr(json, "\"hvx\": 41,") != NULL : !strstr(json, "\"hvx\""));
       CHECK(elapsed_ms == 100);
     } else {
-      CHECK(strstr(json, mode("idle") ? "\"hvx\": \"0%\"" : "\"hvx\": \"41%\""));
-      CHECK(strstr(json, mode("idle") ? "\"hmx\": \"0%\"" : "\"hmx\": \"73%\""));
-      CHECK(strstr(json, mode("idle") ? "\"gpu_util\": \"0%\"" : "\"gpu_util\": \"57%\""));
+      CHECK(strstr(json, mode("idle") ? "\"hvx\": 0," : "\"hvx\": 41,"));
+      CHECK(strstr(json, mode("idle") ? "\"hmx\": 0," : "\"hmx\": 73,"));
+      CHECK(strstr(json, mode("idle") ? "\"gpu_util\": 0," : "\"gpu_util\": 57,"));
       CHECK(elapsed_ms == (continuous() ? 300 : 100));
+      if (mode("clock"))
+        CHECK(strstr(json, "\"a\\\"b_clock\": 900000000,"));
       if (mode("dual"))
-        CHECK(strstr(json, "\"hvx\": \"25%\"") && strstr(json, "\"gpu_util\": \"50%\""));
+        CHECK(strstr(json, "\"hvx\": 25,") && strstr(json, "\"gpu_util\": 50,"));
     }
   }
   CHECK(occurrences(json, "\"device_name\"") == (continuous() ? 3 : num_devices));
+  // -l writes a JSON text sequence, each snapshot between two RS; -s one JSON
+  // text
+  if (continuous())
+    CHECK(json[0] == '\x1e' && occurrences(json, "\x1e{\n") == 3 && occurrences(json, "}\n\x1e") == 3);
+  else
+    CHECK(!strchr(json, '\x1e') && json[0] == '{');
   if (argc >= 3 && strcmp(argv[2], "--emit") == 0)
     fputs(json, stdout);
   return EXIT_SUCCESS;
